@@ -27,6 +27,18 @@ Example of returned output.
 }
 ```
 
+### Status field notes
+
+Observed on two evaporative coolers, each with one MagIQtouch panel and no heater.
+
+| Field | Notes |
+|-----------|-----------------|
+| automatic_clean_running | Reads 8 while the cooler is unavailable to the panel. Seen with the cooler's power cut at its control board, when the panel shows "cooler not detected" a few seconds later, and during a "water not detected at low probe" fault. system_power and evap_fanspeed read 0 at the same time. All three return to normal when the cooler comes back. |
+| evap_mode | Bit 0x10 is set while the panel's quiet mode is limiting the fan speed below the one commanded. evap_fanspeed then reads the limited speed, not the commanded one. The limit itself is set only at the panel and is not in this message. |
+| evap_fanspeed | The speed the cooler is running at, 0 when off. |
+| target_temp | While the cooler runs, the panel re-asserts its own setpoint about once a second, so temp= only takes effect while the cooler is off or in mode 3. |
+| zone1_temp_sensor | 157 means the panel has no reading. |
+
 Sending commands is simple using a POST request in plain/text to the path /command EG: http://192.168.20.112/command
 The body should have a single command in the format setting=value
 
