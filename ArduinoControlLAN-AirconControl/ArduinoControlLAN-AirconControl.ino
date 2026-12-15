@@ -54,6 +54,39 @@ IPAddress UdpLogHost;
 WiFiUDP UdpLogger;
 QueueHandle_t udpLogQueue;
 
+// Frame capture - keeps recent modbus frames in RAM, read back over HTTP at /capture.
+// Pull based, for networks where the module cannot open a connection to a logging host
+// (for example an IoT VLAN blocked from the LAN).
+// Every address on both ports is recorded, but a frame is kept only when it differs from the
+// last kept frame with the same port, address, function and first data byte, so the panel's
+// repeated polls do not flush the buffer.
+#define CAPTUREFRAMES 64
+#define CAPTUREKEYS 64
+#define CAPTUREMAXFRAME 200
+
+struct CapturedFrame {
+  uint32_t seq;  // Increases by one per kept frame, so a reader can drop frames it already has.
+  uint32_t timestamp_ms;
+  uint8_t serialID;
+  uint8_t length;
+  uint8_t data[CAPTUREMAXFRAME];
+};
+
+struct CaptureKey {
+  bool used;
+  uint8_t serialID;
+  uint8_t head[3];
+  uint8_t length;
+  uint16_t crc;
+};
+
+CapturedFrame captureBuffer[CAPTUREFRAMES];
+CaptureKey captureKeys[CAPTUREKEYS];
+volatile bool CaptureEnabled = false;
+uint16_t captureIndex = 0;
+uint32_t captureTotal = 0;
+portMUX_TYPE captureMux = portMUX_INITIALIZER_UNLOCKED;
+
 // Aircon Control Variables.
 bool SystemPower = false;
 uint8_t FanSpeed = 1;
@@ -247,6 +280,7 @@ void WebServerTask(void *parameter) {
   server.on("/raw", HTTP_GET, webDebugResponse);
   server.on("/command", HTTP_POST, webCommandResponse);
   server.on("/network", HTTP_GET, NetworkInfoResponse);
+  server.on("/capture", HTTP_GET, webCaptureResponse);
 
   //WiFi Setup.
   server.on("/wifi", HTTP_GET, wifiSetupResponse);
@@ -370,6 +404,26 @@ void webCommandResponse() {
     if (SerialOutputModbus) {
       Serial.println("Web request: " + body);
     }
+
+    // Frame capture is diagnostic only: it does not touch the command state, so no command is sent.
+    if (body.startsWith("capture=")) {
+      String arg = body.substring(8);
+      arg.trim();
+      if (arg == "on") {
+        CaptureStart();
+      } else if (arg == "off") {
+        CaptureEnabled = false;
+      } else {
+        server.send(400, "text/plain", "Use capture=on or capture=off.");
+        return;
+      }
+      if (SerialOutputModbus) {
+        Serial.println("Frame capture " + arg);
+      }
+      server.send(200, "text/plain", "OK");
+      return;
+    }
+
     lockVariable();
     if (body.indexOf("power=on") != -1) {  // Check if "D1" is in the body
       SystemPower = true;
@@ -485,6 +539,10 @@ bool ProcessMessage(uint8_t msgBuffer[], int msgLength, int SerialID) {
       SerialPrintMessage(msgBuffer, msgLength, SerialID);
     }
 
+    if (CaptureEnabled) {
+      CaptureFrame(msgBuffer, msgLength, SerialID);
+    }
+
     // Seperate Processing functions for each message source/destination.
 
     IoTModuleMessageProcess(msgBuffer, msgLength);  // IOT Module
@@ -573,6 +631,107 @@ void UdpLogTask(void *parameter) {
       UdpLogger.endPacket();
     }
   }
+}
+
+void CaptureStart() {
+  portENTER_CRITICAL(&captureMux);
+  memset(captureKeys, 0, sizeof(captureKeys));
+  captureIndex = 0;
+  captureTotal = 0;
+  CaptureEnabled = true;
+  portEXIT_CRITICAL(&captureMux);
+}
+
+// Called from the relay loop for each CRC-valid frame. Never blocks beyond a short copy.
+void CaptureFrame(uint8_t *msgBuffer, int msgLength, int SerialID) {
+  if (msgLength < 3 || msgLength > CAPTUREMAXFRAME) {
+    return;
+  }
+  uint16_t crc = (msgBuffer[msgLength - 2] << 8 | msgBuffer[msgLength - 1]);
+
+  portENTER_CRITICAL(&captureMux);
+  if (!CaptureEnabled) {
+    portEXIT_CRITICAL(&captureMux);
+    return;
+  }
+
+  // Keep the frame only if it differs from the last kept frame with the same key.
+  // A full key table keeps every frame of a new key.
+  bool keep = true;
+  for (int i = 0; i < CAPTUREKEYS; i++) {
+    CaptureKey &k = captureKeys[i];
+    if (!k.used) {
+      k.used = true;
+      k.serialID = (uint8_t)SerialID;
+      memcpy(k.head, msgBuffer, 3);
+      k.length = (uint8_t)msgLength;
+      k.crc = crc;
+      break;
+    }
+    if (k.serialID == SerialID && memcmp(k.head, msgBuffer, 3) == 0) {
+      if (k.length == msgLength && k.crc == crc) {
+        keep = false;
+      } else {
+        k.length = (uint8_t)msgLength;
+        k.crc = crc;
+      }
+      break;
+    }
+  }
+
+  if (keep) {
+    CapturedFrame &f = captureBuffer[captureIndex];
+    f.seq = captureTotal;
+    f.timestamp_ms = millis();
+    f.serialID = (uint8_t)SerialID;
+    f.length = (uint8_t)msgLength;
+    memcpy(f.data, msgBuffer, msgLength);
+    captureIndex = (captureIndex + 1) % CAPTUREFRAMES;
+    captureTotal++;
+  }
+  portEXIT_CRITICAL(&captureMux);
+}
+
+void webCaptureResponse() {
+  portENTER_CRITICAL(&captureMux);
+  uint32_t total = captureTotal;
+  uint16_t index = captureIndex;
+  bool enabled = CaptureEnabled;
+  portEXIT_CRITICAL(&captureMux);
+
+  uint16_t count = (total < CAPTUREFRAMES) ? (uint16_t)total : CAPTUREFRAMES;
+  uint16_t start = (total < CAPTUREFRAMES) ? 0 : index;
+
+  server.setContentLength(CONTENT_LENGTH_UNKNOWN);
+  server.send(200, "application/json", "");
+
+  char buf[96];
+  snprintf(buf, sizeof(buf), "{\"enabled\":%s,\"total\":%u,\"count\":%u,\"frames\":[",
+           enabled ? "true" : "false", (unsigned)total, (unsigned)count);
+  server.sendContent(buf);
+
+  // Copy one frame at a time so the relay loop is never held up by the network.
+  // A frame overwritten during the dump shows with a newer seq.
+  CapturedFrame f;
+  char hexbuf[CAPTUREMAXFRAME * 2 + 1];
+  for (uint16_t i = 0; i < count; i++) {
+    portENTER_CRITICAL(&captureMux);
+    f = captureBuffer[(start + i) % CAPTUREFRAMES];
+    portEXIT_CRITICAL(&captureMux);
+
+    for (uint16_t j = 0; j < f.length; j++) {
+      sprintf(hexbuf + j * 2, "%02X", f.data[j]);
+    }
+    hexbuf[f.length * 2] = '\0';
+
+    snprintf(buf, sizeof(buf), "%s{\"seq\":%u,\"t\":%u,\"s\":%u,\"len\":%u,\"hex\":\"",
+             i == 0 ? "" : ",", (unsigned)f.seq, (unsigned)f.timestamp_ms, f.serialID, f.length);
+    server.sendContent(buf);
+    server.sendContent(hexbuf);
+    server.sendContent("\"}");
+  }
+
+  server.sendContent("]}");
 }
 
 static uint16_t modbusCRC(uint8_t *buffer, uint16_t buffer_length) {

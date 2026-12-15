@@ -43,6 +43,7 @@ List of available commands, where x is the value.
 | temp2=x| 0-28| Temperature Target for Heater Zone 2|
 | serial=x| on/off| Enables output of Modbus messages to Serial<br>Works with ModBusLogger tool on Serial message mode.|
 | logging=x | 1.2.3.4 / off | Enable UDP stream of modbus messages for logging, supported with ModBusLogger tool.|
+| capture=x | on/off | Records modbus messages in memory for reading at /capture. On clears the buffer and starts recording, off stops recording and keeps the buffer. Does not send a command to the panel.|
 
 
 Additional endpoints are:
@@ -51,5 +52,32 @@ Additional endpoints are:
 | /raw | Provides the raw output from the primary information modbus message sent from the panel to the IOT module. |
 | /wifi | WiFi Configuration Setup Page |
 | /network | Network information |
+| /capture | Messages recorded since capture=on, oldest first (see Frame capture below). |
 | /wifiupdate | Used by the wifi page to save WiFi settings to the device. |
 | /clearsavedwifi | This will clear the saved WiFi settings and restore the default broadcasting AP. |
+
+
+## Frame capture:
+
+An alternative to the UDP stream for networks where the module cannot open a connection to a logging host, such as an IoT VLAN that is blocked from reaching the LAN. The messages are read with a GET request instead.
+
+Every CRC-valid message on both ports is considered, for every address. A message is kept only when it differs from the last kept message with the same port, address, function and first data byte, so the panel's repeated polls do not fill the buffer. The last 64 kept messages are available.
+
+```json
+{
+  "enabled": true,
+  "total": 37,
+  "count": 37,
+  "frames": [
+    { "seq": 0, "t": 4813, "s": 2, "len": 8, "hex": "EB030B0C000D50E2" }
+  ]
+}
+```
+
+| Field | Meaning |
+|-----------|-----------------|
+| total | Messages kept since capture=on. When it is over 64, the oldest have been overwritten. |
+| seq | Increases by one per kept message. A reader polling /capture can skip the ones it already has. |
+| t | Milliseconds since the module started. |
+| s | Port the message arrived on: 1 or 2. |
+| hex | The whole message, CRC included. |
