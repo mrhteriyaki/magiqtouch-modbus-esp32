@@ -87,6 +87,16 @@ uint16_t captureIndex = 0;
 uint32_t captureTotal = 0;
 portMUX_TYPE captureMux = portMUX_INITIALIZER_UNLOCKED;
 
+// Maintenance hold - the ESP becomes the only writer of the unit's 0x0031/0x0032
+// registers for a bounded period. Reads and every other frame still relay normally.
+#define MAINTENANCEHOLDINTERVAL 500
+#define MAINTENANCEHOLDTIMEOUT 300000
+uint8_t maintenanceHoldFrame[MAXMSGSIZE];
+int maintenanceHoldLength = 0;
+volatile bool MaintenanceHoldEnabled = false;
+unsigned long maintenanceHoldStarted = 0;
+unsigned long maintenanceHoldLastSent = 0;
+
 // Aircon Control Variables.
 bool SystemPower = false;
 uint8_t FanSpeed = 1;
@@ -302,18 +312,39 @@ void ModbusRelayLoop(void *parameter) {
   while (true) {
     relaySerial(SerialA, SerialB, SerialAbuffer, SerialAIndex, s1previousMillis, 1);
     relaySerial(SerialB, SerialA, SerialBbuffer, SerialBIndex, s2previousMillis, 2);
+
+    if (MaintenanceHoldEnabled) {
+      unsigned long currentMillis = millis();
+      if (currentMillis - maintenanceHoldStarted >= MAINTENANCEHOLDTIMEOUT) {
+        MaintenanceHoldEnabled = false;
+      } else if (currentMillis - maintenanceHoldLastSent >= MAINTENANCEHOLDINTERVAL &&
+                 currentMillis - s1previousMillis > GAPTHRESHOLD &&
+                 currentMillis - s2previousMillis > GAPTHRESHOLD) {
+        uint8_t holdFrame[MAXMSGSIZE];
+        lockVariable();
+        int holdLength = maintenanceHoldLength;
+        memcpy(holdFrame, maintenanceHoldFrame, holdLength);
+        unlockVariable();
+        SendMessageToUnit(holdFrame, holdLength, true);
+        maintenanceHoldLastSent = currentMillis;
+      }
+    }
   }
 }
 
 void relaySerial(HardwareSerial &inputSerial, HardwareSerial &outputSerial, uint8_t *buffer, int &index, unsigned long &previousMillis, int serialPort) {
+  static bool suppressWallWrite = false;
+
   while (inputSerial.available()) {
     uint8_t incomingByte = inputSerial.read();
-    outputSerial.write(incomingByte);
 
     // Gap Threshold of time between last byte, mark as message complete.
     unsigned long currentMillis = millis();
     if (index > 0 && currentMillis - previousMillis > GAPTHRESHOLD) {
       index = 0;
+      if (serialPort == 2) {
+        suppressWallWrite = false;
+      }
     }
     previousMillis = currentMillis;  // Save current time byte is received.
 
@@ -322,12 +353,41 @@ void relaySerial(HardwareSerial &inputSerial, HardwareSerial &outputSerial, uint
         Serial.println("ERROR: Buffer limit reach - MAXMSGSIZE limit is a problem. Resync triggered.");
       }
       index = 0;
+      if (serialPort == 2) {
+        suppressWallWrite = false;
+      }
     }
 
     // Save byte to buffer and process message.
     buffer[index++] = incomingByte;
+
+    // During a maintenance hold, buffer the first four wall-side bytes so a write to
+    // 0x0031 or 0x0032 can be dropped before any of it reaches the unit. Other frames
+    // are released as soon as their register byte shows that they do not conflict.
+    if (serialPort == 2 && (MaintenanceHoldEnabled || suppressWallWrite)) {
+      if (index < 4) {
+        continue;
+      }
+      if (index == 4) {
+        suppressWallWrite = buffer[0] == 0x02 && buffer[1] == 0x10 && buffer[2] == 0x00 &&
+                            (buffer[3] == 0x31 || buffer[3] == 0x32);
+        if (!suppressWallWrite) {
+          for (int i = 0; i < 4; i++) {
+            outputSerial.write(buffer[i]);
+          }
+        }
+      } else if (!suppressWallWrite) {
+        outputSerial.write(incomingByte);
+      }
+    } else {
+      outputSerial.write(incomingByte);
+    }
+
     if (ProcessMessage(buffer, index, serialPort)) {
       index = 0;
+      if (serialPort == 2) {
+        suppressWallWrite = false;
+      }
     }
   }
 }
@@ -353,6 +413,12 @@ void webRootResponse() {
   hvacJson["zone2_temp_sensor"] = Zone2TempInfo;
   hvacJson["panel_command_count"] = CommandInfo;
   hvacJson["automatic_clean_running"] = AutomaticCleanRunning;
+  hvacJson["maintenance_hold"] = MaintenanceHoldEnabled;
+  if (MaintenanceHoldEnabled) {
+    hvacJson["maintenance_hold_remaining"] = (MAINTENANCEHOLDTIMEOUT - (millis() - maintenanceHoldStarted)) / 1000;
+  } else {
+    hvacJson["maintenance_hold_remaining"] = 0;
+  }
 
   unlockVariable();
 
@@ -420,6 +486,49 @@ void webCommandResponse() {
       if (SerialOutputModbus) {
         Serial.println("Frame capture " + arg);
       }
+      server.send(200, "text/plain", "OK");
+      return;
+    }
+
+    // A maintenance hold is sent by the modbus task, only to the unit. It does not
+    // alter the normal Wi-Fi command state or inject frames back towards the wall.
+    if (body.startsWith("hold=")) {
+      String arg = body.substring(5);
+      arg.trim();
+      if (arg == "off") {
+        lockVariable();
+        MaintenanceHoldEnabled = false;
+        maintenanceHoldLength = 0;
+        unlockVariable();
+        server.send(200, "text/plain", "OK");
+        return;
+      }
+
+      int frameLength = arg.length() / 2;
+      bool valid = arg.length() >= 8 && arg.length() % 2 == 0 && frameLength <= MAXMSGSIZE;
+      uint8_t newFrame[MAXMSGSIZE];
+      for (int i = 0; valid && i < frameLength; i++) {
+        char high = arg.charAt(i * 2);
+        char low = arg.charAt(i * 2 + 1);
+        if (!isHexadecimalDigit(high) || !isHexadecimalDigit(low)) {
+          valid = false;
+          break;
+        }
+        String byteString = arg.substring(i * 2, i * 2 + 2);
+        newFrame[i] = (uint8_t)strtol(byteString.c_str(), NULL, 16);
+      }
+      if (!valid) {
+        server.send(400, "text/plain", "Use hold=<even hex bytes> or hold=off.");
+        return;
+      }
+
+      lockVariable();
+      memcpy(maintenanceHoldFrame, newFrame, frameLength);
+      maintenanceHoldLength = frameLength;
+      maintenanceHoldStarted = millis();
+      maintenanceHoldLastSent = 0;
+      MaintenanceHoldEnabled = true;
+      unlockVariable();
       server.send(200, "text/plain", "OK");
       return;
     }
@@ -1073,6 +1182,34 @@ void SendMessage(uint8_t *msgBuffer, int length, bool sendcrc) {
   if (SerialOutputModbus || UdpLoggingEnabled) {
     if (sendcrc) {
       // Create temporary buffer with CRC included
+      uint8_t tempBuffer[MAXMSGSIZE + 2];
+      memcpy(tempBuffer, msgBuffer, length);
+      tempBuffer[length] = highByte;
+      tempBuffer[length + 1] = lowByte;
+      SerialPrintMessage(tempBuffer, length + 2, 0);
+    } else {
+      SerialPrintMessage(msgBuffer, length, 0);
+    }
+  }
+}
+
+// Send only towards the unit (SerialA). Maintenance frames must not be reflected
+// into the wall controller's receive port, and only the modbus task calls this path.
+void SendMessageToUnit(uint8_t *msgBuffer, int length, bool sendcrc) {
+  for (uint8_t i = 0; i < length; i++) {
+    SerialA.write(msgBuffer[i]);
+  }
+
+  uint16_t crcval = modbusCRC(msgBuffer, length);
+  uint8_t highByte = (crcval >> 8) & 0xFF;
+  uint8_t lowByte = crcval & 0xFF;
+  if (sendcrc) {
+    SerialA.write(highByte);
+    SerialA.write(lowByte);
+  }
+
+  if (SerialOutputModbus || UdpLoggingEnabled) {
+    if (sendcrc) {
       uint8_t tempBuffer[MAXMSGSIZE + 2];
       memcpy(tempBuffer, msgBuffer, length);
       tempBuffer[length] = highByte;
