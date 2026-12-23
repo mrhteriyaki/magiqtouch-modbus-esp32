@@ -341,6 +341,10 @@ void relaySerial(HardwareSerial &inputSerial, HardwareSerial &outputSerial, uint
     // Gap Threshold of time between last byte, mark as message complete.
     unsigned long currentMillis = millis();
     if (index > 0 && currentMillis - previousMillis > GAPTHRESHOLD) {
+      if (SerialOutputModbus || UdpLoggingEnabled) {
+        // S3/S4 are incomplete or CRC-invalid bytes discarded on the unit/wall side.
+        SerialPrintMessage(buffer, index, serialPort + 2);
+      }
       index = 0;
       if (serialPort == 2) {
         suppressWallWrite = false;
@@ -352,6 +356,9 @@ void relaySerial(HardwareSerial &inputSerial, HardwareSerial &outputSerial, uint
       if (SerialOutputModbus) {
         Serial.println("ERROR: Buffer limit reach - MAXMSGSIZE limit is a problem. Resync triggered.");
       }
+      if (SerialOutputModbus || UdpLoggingEnabled) {
+        SerialPrintMessage(buffer, index, serialPort + 2);
+      }
       index = 0;
       if (serialPort == 2) {
         suppressWallWrite = false;
@@ -361,16 +368,19 @@ void relaySerial(HardwareSerial &inputSerial, HardwareSerial &outputSerial, uint
     // Save byte to buffer and process message.
     buffer[index++] = incomingByte;
 
-    // During a maintenance hold, buffer the first four wall-side bytes so a write to
-    // 0x0031 or 0x0032 can be dropped before any of it reaches the unit. Other frames
-    // are released as soon as their register byte shows that they do not conflict.
-    if (serialPort == 2 && (MaintenanceHoldEnabled || suppressWallWrite)) {
+    // Buffer the first four wall-side bytes so non-unit traffic and, during a hold,
+    // writes to 0x0031 or 0x0032 can be dropped before they reach the unit. Unit
+    // traffic is released as soon as its register byte shows that it can pass.
+    if (serialPort == 2) {
       if (index < 4) {
         continue;
       }
       if (index == 4) {
-        suppressWallWrite = buffer[0] == 0x02 && buffer[1] == 0x10 && buffer[2] == 0x00 &&
-                            (buffer[3] == 0x31 || buffer[3] == 0x32);
+        // The unit bus carries only unit-addressed frames. Wall/Wi-Fi and other-panel
+        // traffic is answered on the wall port and must not collide with unit replies.
+        suppressWallWrite = buffer[0] != 0x02 ||
+                            (MaintenanceHoldEnabled && buffer[0] == 0x02 && buffer[1] == 0x10 &&
+                             buffer[2] == 0x00 && (buffer[3] == 0x31 || buffer[3] == 0x32));
         if (!suppressWallWrite) {
           for (int i = 0; i < 4; i++) {
             outputSerial.write(buffer[i]);
@@ -874,7 +884,7 @@ void SendIOTModuleStatus() {
                                         0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
                                         0x00, 0x00, 0x00, 0x00, 0x04, 0x00 };
   if (!MonitorMode) {
-    SendMessage(IOTModuleStatusResponse, 39, true);
+    SendMessageToWall(IOTModuleStatusResponse, 39, true);
   }
 }
 
@@ -994,7 +1004,7 @@ void SendCommandMessage() {
     0x00, 0x00, 0x00, 0x00, 0x00
   };  // length is 29
   if (!MonitorMode) {
-    SendMessage(IOTCommandMessage, 29, true);
+    SendMessageToWall(IOTCommandMessage, 29, true);
   }
 }
 
@@ -1120,7 +1130,7 @@ void IoTModuleMessageProcess(uint8_t msgBuffer[], int msgLength) {
   // Match initial request with CRC - 8 Bytes.
   if (checkPattern(msgBuffer, IOTModuleInfoRequest, 8)) {
     if (!MonitorMode) {
-      SendMessage(IOTModuleInfoResponse, 13, true);
+      SendMessageToWall(IOTModuleInfoResponse, 13, true);
     }
 
     return;
@@ -1146,7 +1156,7 @@ bool checkPatternConfirm(uint8_t *msgBuffer, uint8_t *checkpattern) {
     }
   }
   if (!MonitorMode) {
-    SendMessage(msgBuffer, 8, false);
+    SendMessageToWall(msgBuffer, 8, false);
   }
   return true;
 }
@@ -1182,6 +1192,34 @@ void SendMessage(uint8_t *msgBuffer, int length, bool sendcrc) {
   if (SerialOutputModbus || UdpLoggingEnabled) {
     if (sendcrc) {
       // Create temporary buffer with CRC included
+      uint8_t tempBuffer[MAXMSGSIZE + 2];
+      memcpy(tempBuffer, msgBuffer, length);
+      tempBuffer[length] = highByte;
+      tempBuffer[length + 1] = lowByte;
+      SerialPrintMessage(tempBuffer, length + 2, 0);
+    } else {
+      SerialPrintMessage(msgBuffer, length, 0);
+    }
+  }
+}
+
+// Answer wall/Wi-Fi protocol requests only on the wall port (SerialB). Sending these
+// responses to the unit as well creates needless collisions with the unit's replies.
+void SendMessageToWall(uint8_t *msgBuffer, int length, bool sendcrc) {
+  for (uint8_t i = 0; i < length; i++) {
+    SerialB.write(msgBuffer[i]);
+  }
+
+  uint16_t crcval = modbusCRC(msgBuffer, length);
+  uint8_t highByte = (crcval >> 8) & 0xFF;
+  uint8_t lowByte = crcval & 0xFF;
+  if (sendcrc) {
+    SerialB.write(highByte);
+    SerialB.write(lowByte);
+  }
+
+  if (SerialOutputModbus || UdpLoggingEnabled) {
+    if (sendcrc) {
       uint8_t tempBuffer[MAXMSGSIZE + 2];
       memcpy(tempBuffer, msgBuffer, length);
       tempBuffer[length] = highByte;
