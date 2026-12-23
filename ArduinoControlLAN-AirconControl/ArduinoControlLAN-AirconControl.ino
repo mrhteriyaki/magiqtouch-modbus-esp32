@@ -57,9 +57,8 @@ QueueHandle_t udpLogQueue;
 // Frame capture - keeps recent modbus frames in RAM, read back over HTTP at /capture.
 // Pull based, for networks where the module cannot open a connection to a logging host
 // (for example an IoT VLAN blocked from the LAN).
-// Every address on both ports is recorded, but a frame is kept only when it differs from the
-// last kept frame with the same port, address, function and first data byte, so the panel's
-// repeated polls do not flush the buffer.
+// Every CRC-valid frame on both ports is recorded. The 64-frame ring is a short raw
+// history; the separately cached full unit status provides the current unit state.
 #define CAPTUREFRAMES 64
 #define CAPTUREKEYS 64
 #define CAPTUREMAXFRAME 200
@@ -96,6 +95,15 @@ int maintenanceHoldLength = 0;
 volatile bool MaintenanceHoldEnabled = false;
 unsigned long maintenanceHoldStarted = 0;
 unsigned long maintenanceHoldLastSent = 0;
+
+// Full unit status (0x0018, 32 registers). Polled only while both sides are idle and
+// cached as raw bytes until individual fields have a verified meaning.
+#define UNITSTATUSPOLLINTERVAL 2000
+uint8_t unitStatusData[64];
+char unitStatusHex[129] = "";
+uint32_t unitStatusSequence = 0;
+unsigned long unitStatusTimestamp = 0;
+unsigned long unitStatusLastPoll = 0;
 
 // Aircon Control Variables.
 bool SystemPower = false;
@@ -329,6 +337,15 @@ void ModbusRelayLoop(void *parameter) {
         maintenanceHoldLastSent = currentMillis;
       }
     }
+
+    unsigned long pollMillis = millis();
+    if (pollMillis - unitStatusLastPoll >= UNITSTATUSPOLLINTERVAL &&
+        pollMillis - s1previousMillis > GAPTHRESHOLD &&
+        pollMillis - s2previousMillis > GAPTHRESHOLD) {
+      uint8_t statusRequest[] = { 0x02, 0x03, 0x00, 0x18, 0x00, 0x20 };
+      SendMessageToUnit(statusRequest, sizeof(statusRequest), true);
+      unitStatusLastPoll = pollMillis;
+    }
   }
 }
 
@@ -428,6 +445,13 @@ void webRootResponse() {
     hvacJson["maintenance_hold_remaining"] = (MAINTENANCEHOLDTIMEOUT - (millis() - maintenanceHoldStarted)) / 1000;
   } else {
     hvacJson["maintenance_hold_remaining"] = 0;
+  }
+  hvacJson["unit_status_seq"] = unitStatusSequence;
+  hvacJson["unit_status_age_ms"] = unitStatusSequence > 0 ? (long)(millis() - unitStatusTimestamp) : -1;
+  hvacJson["unit_status_raw"] = unitStatusHex;
+  if (unitStatusSequence > 0) {
+    hvacJson["unit_normal_command"] = (unitStatusData[50] << 8) | unitStatusData[51];
+    hvacJson["unit_operating_state"] = (unitStatusData[58] << 8) | unitStatusData[59];
   }
 
   unlockVariable();
@@ -654,6 +678,21 @@ bool ProcessMessage(uint8_t msgBuffer[], int msgLength, int SerialID) {
   uint16_t crcraw = (msgBuffer[msgLength - 2] << 8 | msgBuffer[msgLength - 1]);
   uint16_t expectedcrc = modbusCRC(msgBuffer, msgLength - 2);
   if (crcraw == expectedcrc) {
+    if (SerialID == 1 && msgLength == 69 && msgBuffer[0] == 0x02 &&
+        msgBuffer[1] == 0x03 && msgBuffer[2] == 0x40) {
+      static const char hexDigits[] = "0123456789ABCDEF";
+      lockVariable();
+      memcpy(unitStatusData, msgBuffer + 3, 64);
+      for (int i = 0; i < 64; i++) {
+        unitStatusHex[i * 2] = hexDigits[unitStatusData[i] >> 4];
+        unitStatusHex[i * 2 + 1] = hexDigits[unitStatusData[i] & 0x0F];
+      }
+      unitStatusHex[128] = '\0';
+      unitStatusSequence++;
+      unitStatusTimestamp = millis();
+      unlockVariable();
+    }
+
     if (SerialOutputModbus || UdpLoggingEnabled) {
       SerialPrintMessage(msgBuffer, msgLength, SerialID);
     }
@@ -766,48 +805,22 @@ void CaptureFrame(uint8_t *msgBuffer, int msgLength, int SerialID) {
   if (msgLength < 3 || msgLength > CAPTUREMAXFRAME) {
     return;
   }
-  uint16_t crc = (msgBuffer[msgLength - 2] << 8 | msgBuffer[msgLength - 1]);
-
   portENTER_CRITICAL(&captureMux);
   if (!CaptureEnabled) {
     portEXIT_CRITICAL(&captureMux);
     return;
   }
 
-  // Keep the frame only if it differs from the last kept frame with the same key.
-  // A full key table keeps every frame of a new key.
-  bool keep = true;
-  for (int i = 0; i < CAPTUREKEYS; i++) {
-    CaptureKey &k = captureKeys[i];
-    if (!k.used) {
-      k.used = true;
-      k.serialID = (uint8_t)SerialID;
-      memcpy(k.head, msgBuffer, 3);
-      k.length = (uint8_t)msgLength;
-      k.crc = crc;
-      break;
-    }
-    if (k.serialID == SerialID && memcmp(k.head, msgBuffer, 3) == 0) {
-      if (k.length == msgLength && k.crc == crc) {
-        keep = false;
-      } else {
-        k.length = (uint8_t)msgLength;
-        k.crc = crc;
-      }
-      break;
-    }
-  }
-
-  if (keep) {
-    CapturedFrame &f = captureBuffer[captureIndex];
-    f.seq = captureTotal;
-    f.timestamp_ms = millis();
-    f.serialID = (uint8_t)SerialID;
-    f.length = (uint8_t)msgLength;
-    memcpy(f.data, msgBuffer, msgLength);
-    captureIndex = (captureIndex + 1) % CAPTUREFRAMES;
-    captureTotal++;
-  }
+  // Keep every CRC-valid frame. The ring is a short raw history, not a deduplicated
+  // summary; unitStatusSequence and the full-status cache provide the lasting state.
+  CapturedFrame &f = captureBuffer[captureIndex];
+  f.seq = captureTotal;
+  f.timestamp_ms = millis();
+  f.serialID = (uint8_t)SerialID;
+  f.length = (uint8_t)msgLength;
+  memcpy(f.data, msgBuffer, msgLength);
+  captureIndex = (captureIndex + 1) % CAPTUREFRAMES;
+  captureTotal++;
   portEXIT_CRITICAL(&captureMux);
 }
 
