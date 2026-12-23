@@ -56,6 +56,7 @@ List of available commands, where x is the value.
 | serial=x| on/off| Enables output of Modbus messages to Serial<br>Works with ModBusLogger tool on Serial message mode.|
 | logging=x | 1.2.3.4 / off | Enable UDP stream of modbus messages for logging, supported with ModBusLogger tool.|
 | capture=x | on/off | Records modbus messages in memory for reading at /capture. On clears the buffer and starts recording, off stops recording and keeps the buffer. Does not send a command to the panel.|
+| hold=x | <hex bytes> / off | Maintenance hold: sends the given frame to the unit only, every 500 ms while both ports are idle, for up to 5 minutes, suppressing conflicting panel writes to registers 0x0031 and 0x0032. `off` ends the hold early. Does not change the normal command state. See Maintenance hold below.|
 
 
 Additional endpoints are:
@@ -73,7 +74,7 @@ Additional endpoints are:
 
 An alternative to the UDP stream for networks where the module cannot open a connection to a logging host, such as an IoT VLAN that is blocked from reaching the LAN. The messages are read with a GET request instead.
 
-Every CRC-valid message on both ports is considered, for every address. A message is kept only when it differs from the last kept message with the same port, address, function and first data byte, so the panel's repeated polls do not fill the buffer. The last 64 kept messages are available.
+Every CRC-valid message on both ports is recorded, for every address. The last 64 messages are kept in a ring buffer; the full unit status cache (see below) provides the lasting unit state.
 
 ```json
 {
@@ -93,3 +94,21 @@ Every CRC-valid message on both ports is considered, for every address. A messag
 | t | Milliseconds since the module started. |
 | s | Port the message arrived on: 1 or 2. |
 | hex | The whole message, CRC included. |
+
+## Unit status:
+
+The module polls the unit every 2 seconds while both ports are idle, reading 32 registers from 0x0018, and caches the reply in the JSON status. Only unit-addressed traffic reaches the unit bus; panel and Wi-Fi protocol traffic is answered on the panel port, so it does not collide with unit replies.
+
+| Field | Meaning |
+|-----------|-----------------|
+| unit_status_seq | Increases by one per valid reply. A reader can tell whether the cache has advanced. |
+| unit_status_age_ms | Milliseconds since the last valid reply, or -1 before the first reply. |
+| unit_status_raw | The 64 data bytes of the last reply, as hex. Most fields are not yet decoded. |
+| unit_normal_command | Decoded from bytes 50-51 of the reply. |
+| unit_operating_state | Decoded from bytes 58-59 of the reply. |
+| maintenance_hold | True while a maintenance hold is active. |
+| maintenance_hold_remaining | Seconds left in the hold, or 0 when no hold is active. |
+
+## Maintenance hold:
+
+`hold=<hex bytes>` makes the module the only writer of the unit's 0x0031 and 0x0032 registers for up to 5 minutes. The given frame is sent to the unit only, every 500 ms while both ports are idle. Panel writes to 0x0031 or 0x0032 are suppressed for the duration; all other traffic relays normally. The hold ends after 5 minutes or with `hold=off`. It does not alter the normal command state or send anything back towards the panel. The frame is supplied as raw hex bytes, so the caller must construct a valid Modbus frame for the unit. On release the panel may resume `0x0031 = 0x0002`; normal command handling must restore the desired mode and fan speed.
