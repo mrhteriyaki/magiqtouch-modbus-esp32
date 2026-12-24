@@ -26,7 +26,7 @@ It provides local access and control with a simple [REST API](Docs/Api.md).
 The device will then reboot and join the WiFi network with the provided details.  
 (If you enter in the incorrect wifi details, you will need to re-flash with the 'erase all flash' option enabled to clear the saved settings.)
 11. Confirm the device is accessible by browsing to http://esp32-aircon.local/  
-A JSON formatted response is displayed similar to [this example](Docs/Api.md).  
+The control page is displayed. Status information in JSON format is available from http://esp32-aircon.local/api, similar to [this example](Docs/Api.md).  
 
 Wiring diagram for the device:  
 (Note Ethernet boards use alternate pins)  

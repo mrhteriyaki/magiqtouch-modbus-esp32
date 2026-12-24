@@ -12,6 +12,8 @@
 
 #include "NetworkSettings.h"
 #include "PinSettings.h"
+#include "ControlPage.h"
+#include "CapturePage.h"
 
 // Max message size for modbus, reduce due to ram usage.
 #define MAXMSGSIZE 256
@@ -54,6 +56,62 @@ IPAddress UdpLogHost;
 WiFiUDP UdpLogger;
 QueueHandle_t udpLogQueue;
 
+// Frame capture - keeps the most recent modbus messages in RAM, read with GET /capture.
+// Alternative to UDP logging when the module cannot reach a logging host.
+#define CAPTUREFRAMES 64
+
+struct CapturedFrame {
+  uint32_t seq;  // Increases by one per message.
+  uint32_t timestamp;
+  uint16_t length;
+  uint8_t serialID;
+  uint8_t data[MAXMSGSIZE + 2];  // +2 allows for CRC appended by SendMessage.
+};
+
+CapturedFrame captureBuffer[CAPTUREFRAMES];
+volatile bool CaptureEnabled = false;
+uint32_t captureTotal = 0;
+portMUX_TYPE captureMux = portMUX_INITIALIZER_UNLOCKED;
+
+// Direction - which serial port (1 or 2) the control panel is wired to.
+// Detected from the panel's messages to the IOT module, unless set with panelport=1 or panelport=2.
+#define IOTSLAVEID 0xEB
+volatile uint8_t PanelPortSetting = 0;   // 0 = Auto.
+volatile uint8_t PanelPortDetected = 0;  // 0 = Not known yet.
+int replyPort = 0;                       // Port the message being processed arrived on. Modbus task only.
+
+// Installed units - set when a unit replies to the panel, kept until restart.
+#define EVAPSLAVEID 0x02
+#define HEATERSLAVEID 0x8D
+#define UNITDETECTTIME 60000  // Allowed after the first reply for the other unit to reply, normally under 10 seconds.
+volatile bool EvapDetected = false;
+volatile bool HeaterDetected = false;
+volatile bool UnitDetectionDone = false;
+unsigned long unitFirstReplyTime = 0;  // Modbus task only.
+
+// Heater zones on this system, set with zones=1 or zones=2. Reporting only, used by the control page.
+volatile uint8_t ZoneCountSetting = 2;
+
+// Evap unit status, saved from the replies to the control panel's own requests (32 registers from 0x0018).
+#define EVAPSTATUSSIZE 64
+uint8_t evapStatusData[EVAPSTATUSSIZE];
+uint32_t evapStatusCount = 0;
+unsigned long evapStatusTime = 0;
+
+// Registers 0x0031 and 0x0035 are also updated from the panel's more frequent single register messages.
+int evapCommand = -1;  // -1 = Not known yet.
+unsigned long evapCommandTime = 0;
+int evapState = -1;
+unsigned long evapStateTime = 0;
+int heldCommand = -1;  // Command sent in place of the panel's by a hold. Modbus task only.
+
+// Maintenance hold - replaces the fan/pump/drain value in the panel's own writes to evap register 0x0031.
+// Nothing extra is sent, the panel is back in control from its next write once the hold ends.
+#define HOLDTIMEOUT 300000
+volatile int holdValue = -1;  // -1 = Off.
+volatile unsigned long holdStarted = 0;
+volatile uint32_t holdCount = 0;  // Panel writes changed by the current hold.
+
 // Aircon Control Variables.
 bool SystemPower = false;
 uint8_t FanSpeed = 1;
@@ -79,6 +137,21 @@ uint8_t TargetTempInfo = 0x0;
 uint8_t TargetTemp2Info = 0x0;
 uint8_t ThermisterTempInfo = 0x0;
 uint8_t AutomaticCleanRunning = 0x0;
+
+// Zone names set on the panel. Empty until received, the panel sends them about every 20 seconds.
+#define ZONENAMESIZE 20
+char Zone1NameInfo[ZONENAMESIZE + 1] = "";
+char Zone2NameInfo[ZONENAMESIZE + 1] = "";
+
+// Unit details for /systeminfo, empty until received. The panel sends the cooler and heater details about every 15 seconds.
+#define MODELSIZE 16
+char EvapModelInfo[MODELSIZE + 1] = "";
+char EvapSerialInfo[12] = "";
+char EvapSoftwareInfo[16] = "";
+char HeaterModelInfo[MODELSIZE + 1] = "";
+char HeaterSerialInfo[12] = "";
+char HeaterSoftwareInfo[16] = "";
+char PanelSoftwareInfo[9] = "";  // Only sent when the panel starts.
 
 // Derived from panel info. Reporting only.
 bool initialSyncDone = false;  // No valid panel state known until first resync.
@@ -106,6 +179,9 @@ uint8_t x18v = 0x14;  // Zone 1 Temp
 // Request for IOT Module info - Sends MAC address.
 uint8_t IOTModuleInfoRequest[] = { 0xEB, 0x03, 0x03, 0xE4, 0x00, 0x05, 0xD3, 0x70 };
 uint8_t IOTModuleInfoResponse[] = { 0xEB, 0x03, 0x0A, 0x01, 0x09, 0x01, 0x09, 0x70, 0x90, 0x2C, 0x65, 0x27, 0x0B };  // 13 bytes length, does not include CRC (0xA8, 0x11)
+
+// The panel also sends this request for 6 registers (EB 03 03 E4 00 06). It is not answered on purpose, answering it
+// is the likely cause of a "System modification detected" prompt when the panel restarts.
 
 // 0xEB, 0x03, 0x0A, Version, MAC ADDRESS, 0xA8, 0x11
 // Version is 0x01, 0x09, 0x01, 0x09
@@ -220,6 +296,13 @@ void setup() {
   // Prefill messages used for webserver.
   memset(eb1008e600_request, 0, eb1008e600_size);
 
+  // Load saved panel direction and zones.
+  Preferences modbusPrefs;
+  modbusPrefs.begin("modbus", false);
+  PanelPortSetting = modbusPrefs.getUChar("panelport", 0);
+  ZoneCountSetting = modbusPrefs.getUChar("zones", 2);
+  modbusPrefs.end();
+
   // Start Modbus Proxy
   xTaskCreatePinnedToCore(ModbusRelayLoop, "ModbusRelayLoop", 16384, NULL, 1, NULL, 1);
 
@@ -244,9 +327,13 @@ void loop() {
 
 void WebServerTask(void *parameter) {
   server.on("/", HTTP_GET, webRootResponse);
+  server.on("/api", HTTP_GET, webStatusResponse);
+  server.on("/systeminfo", HTTP_GET, webSystemInfoResponse);
   server.on("/raw", HTTP_GET, webDebugResponse);
   server.on("/command", HTTP_POST, webCommandResponse);
   server.on("/network", HTTP_GET, NetworkInfoResponse);
+  server.on("/capture", HTTP_GET, webCaptureResponse);
+  server.on("/modbus", HTTP_GET, webCapturePageResponse);
 
   //WiFi Setup.
   server.on("/wifi", HTTP_GET, wifiSetupResponse);
@@ -268,13 +355,70 @@ void ModbusRelayLoop(void *parameter) {
   while (true) {
     relaySerial(SerialA, SerialB, SerialAbuffer, SerialAIndex, s1previousMillis, 1);
     relaySerial(SerialB, SerialA, SerialBbuffer, SerialBIndex, s2previousMillis, 2);
+
+    if (holdValue >= 0 && millis() - holdStarted >= HOLDTIMEOUT) {
+      lockVariable();
+      if (millis() - holdStarted >= HOLDTIMEOUT) {  // Check again, may have just been restarted.
+        holdValue = -1;
+      }
+      unlockVariable();
+    }
   }
+}
+
+// Port the control panel is connected to, 0 if not known.
+uint8_t PanelPort() {
+  return (PanelPortSetting != 0) ? PanelPortSetting : PanelPortDetected;
+}
+
+// Forward the newest byte in the buffer to the other port.
+void RelayByte(HardwareSerial &outputSerial, uint8_t *buffer, int index, int serialPort) {
+  static const uint8_t evapCommandWrite[] = { 0x02, 0x10, 0x00, 0x31, 0x00, 0x01, 0x02 };
+  static bool dropFrame[3] = { false, false, false };
+  static bool holdFrame[3] = { false, false, false };
+  static uint8_t holdBuffer[11];
+
+  uint8_t outByte = buffer[index - 1];
+  bool fromPanel = (serialPort == PanelPort()) && !MonitorMode;
+
+  if (index == 1) {
+    // Panel messages for the IOT module are answered here, keep them off the unit side.
+    dropFrame[serialPort] = fromPanel && outByte == IOTSLAVEID;
+    holdFrame[serialPort] = false;
+  }
+  if (dropFrame[serialPort]) {
+    return;
+  }
+
+  // Byte 9 is the fan/pump/drain value. Not applied while the panel is using the heater.
+  if (index == 9 && fromPanel && memcmp(buffer, evapCommandWrite, sizeof(evapCommandWrite)) == 0) {
+    int value = holdValue;
+    if (value >= 0 && HeaterModeInfo == 0) {
+      memcpy(holdBuffer, buffer, 8);
+      holdBuffer[8] = (uint8_t)value;
+      outByte = holdBuffer[8];
+      holdFrame[serialPort] = true;
+    }
+  } else if (holdFrame[serialPort] && (index == 10 || index == 11)) {
+    // Replace the CRC. Any error in the received CRC is carried over so a corrupt message stays invalid.
+    uint16_t oldcrc = modbusCRC(buffer, 9);
+    uint16_t newcrc = modbusCRC(holdBuffer, 9);
+    int shift = (index == 10) ? 8 : 0;
+    outByte ^= (uint8_t)((oldcrc >> shift) ^ (newcrc >> shift));
+    holdBuffer[index - 1] = outByte;
+    if (index == 11 && modbusCRC(holdBuffer, 9) == (holdBuffer[9] << 8 | holdBuffer[10])) {
+      holdCount = holdCount + 1;
+      heldCommand = (holdBuffer[7] << 8) | holdBuffer[8];
+      LogMessage(holdBuffer, 11, 0);
+    }
+  }
+
+  outputSerial.write(outByte);
 }
 
 void relaySerial(HardwareSerial &inputSerial, HardwareSerial &outputSerial, uint8_t *buffer, int &index, unsigned long &previousMillis, int serialPort) {
   while (inputSerial.available()) {
     uint8_t incomingByte = inputSerial.read();
-    outputSerial.write(incomingByte);
 
     // Gap Threshold of time between last byte, mark as message complete.
     unsigned long currentMillis = millis();
@@ -292,6 +436,7 @@ void relaySerial(HardwareSerial &inputSerial, HardwareSerial &outputSerial, uint
 
     // Save byte to buffer and process message.
     buffer[index++] = incomingByte;
+    RelayByte(outputSerial, buffer, index, serialPort);
     if (ProcessMessage(buffer, index, serialPort)) {
       index = 0;
     }
@@ -299,10 +444,14 @@ void relaySerial(HardwareSerial &inputSerial, HardwareSerial &outputSerial, uint
 }
 
 void webRootResponse() {
+  server.sendHeader("Cache-Control", "no-cache");
+  server.send_P(200, "text/html", CONTROL_PAGE_HTML);
+}
+
+void webStatusResponse() {
   lockVariable();
 
   hvacJson.clear();
-  hvacJson["module_name"] = LanController::NET_HOSTNAME;
   hvacJson["uptime"] = getUptimeFormatted();
   hvacJson["system_power"] = SystemPowerInfo;
   hvacJson["system_mode"] = ReportedMode;
@@ -319,6 +468,33 @@ void webRootResponse() {
   hvacJson["zone2_temp_sensor"] = Zone2TempInfo;
   hvacJson["panel_command_count"] = CommandInfo;
   hvacJson["automatic_clean_running"] = AutomaticCleanRunning;
+
+  unlockVariable();
+
+  serializeJsonPretty(hvacJson, jsonstring);
+  server.send(200, "application/json", jsonstring);
+}
+
+// Details that rarely change, kept out of /api as that is requested often.
+void webSystemInfoResponse() {
+  lockVariable();
+
+  hvacJson.clear();
+  hvacJson["module_name"] = LanController::NET_HOSTNAME;
+  hvacJson["module_mac"] = WiFi.macAddress();
+  hvacJson["panel_software"] = PanelSoftwareInfo;
+  hvacJson["evap_detected"] = EvapDetected ? 1 : 0;
+  hvacJson["evap_model"] = EvapModelInfo;
+  hvacJson["evap_serial"] = EvapSerialInfo;
+  hvacJson["evap_software"] = EvapSoftwareInfo;
+  hvacJson["heater_detected"] = HeaterDetected ? 1 : 0;
+  hvacJson["heater_model"] = HeaterModelInfo;
+  hvacJson["heater_serial"] = HeaterSerialInfo;
+  hvacJson["heater_software"] = HeaterSoftwareInfo;
+  hvacJson["unit_detection_done"] = UnitDetectionDone ? 1 : 0;
+  hvacJson["zones"] = ZoneCountSetting;
+  hvacJson["zone1_name"] = Zone1NameInfo;
+  hvacJson["zone2_name"] = Zone2NameInfo;
 
   unlockVariable();
 
@@ -343,6 +519,33 @@ void webDebugResponse() {
   }
 
   hvacJson["eb1008e600_cp1data"] = eb1008char;
+
+  hvacJson["panel_port"] = PanelPort();
+  hvacJson["panel_port_setting"] = PanelPortSetting;
+  hvacJson["panel_port_detected"] = PanelPortDetected;
+
+  hvacJson["unit_status_seq"] = evapStatusCount;
+  if (evapStatusCount > 0) {
+    char statusHex[EVAPSTATUSSIZE * 2 + 1];
+    BytesToHex(evapStatusData, EVAPSTATUSSIZE, statusHex);
+    hvacJson["unit_status_age_ms"] = millis() - evapStatusTime;
+    hvacJson["unit_status_raw"] = statusHex;
+  }
+  if (evapCommand >= 0) {
+    hvacJson["unit_normal_command"] = evapCommand;
+    hvacJson["unit_normal_command_age_ms"] = millis() - evapCommandTime;
+  }
+  if (evapState >= 0) {
+    hvacJson["unit_operating_state"] = evapState;
+    hvacJson["unit_operating_state_age_ms"] = millis() - evapStateTime;
+  }
+
+  hvacJson["maintenance_hold"] = (holdValue >= 0);
+  if (holdValue >= 0) {
+    unsigned long holdElapsed = millis() - holdStarted;
+    hvacJson["maintenance_hold_remaining"] = (holdElapsed < HOLDTIMEOUT) ? (HOLDTIMEOUT - holdElapsed) / 1000 : 0;
+    hvacJson["maintenance_hold_count"] = holdCount;
+  }
 
   unlockVariable();
 
@@ -370,6 +573,21 @@ void webCommandResponse() {
     if (SerialOutputModbus) {
       Serial.println("Web request: " + body);
     }
+    // Module settings and diagnostics, these do not send a command to the panel.
+    if (body.startsWith("capture=")) {
+      webCaptureCommand(body.substring(8));
+      return;
+    } else if (body.startsWith("panelport=")) {
+      webPanelPortCommand(body.substring(10));
+      return;
+    } else if (body.startsWith("zones=")) {
+      webZonesCommand(body.substring(6));
+      return;
+    } else if (body.startsWith("hold=")) {
+      webHoldCommand(body.substring(5));
+      return;
+    }
+
     lockVariable();
     if (body.indexOf("power=on") != -1) {  // Check if "D1" is in the body
       SystemPower = true;
@@ -427,7 +645,11 @@ void webCommandResponse() {
         Serial.println("UDP Logging host invalid: " + host);
       }
     } else if (body.startsWith("send=")) {
-      SendMessageString(body.substring(5));
+      if (!SendMessageString(body.substring(5))) {
+        unlockVariable();
+        server.send(400, "text/plain", "Use send=<hex bytes>, 1 to " + String(MAXMSGSIZE) + " bytes without the CRC.");
+        return;
+      }
     } else if (body.startsWith("fanspeed=")) {
       int number = body.substring(9).toInt();
       if (number >= 1 && number <= 10) {
@@ -473,6 +695,117 @@ void webCommandResponse() {
   }
 }
 
+// capture=on clears and starts recording, capture=off stops and keeps the messages.
+void webCaptureCommand(String arg) {
+  arg.trim();
+  if (arg == "on") {
+    portENTER_CRITICAL(&captureMux);
+    captureTotal = 0;
+    CaptureEnabled = true;
+    portEXIT_CRITICAL(&captureMux);
+  } else if (arg == "off") {
+    CaptureEnabled = false;
+  } else {
+    server.send(400, "text/plain", "Use capture=on or capture=off.");
+    return;
+  }
+  server.send(200, "text/plain", "OK");
+}
+
+// panelport=auto, 1 or 2. Saved and kept after a restart.
+void webPanelPortCommand(String arg) {
+  arg.trim();
+  uint8_t port = 0;
+  if (arg == "1") {
+    port = 1;
+  } else if (arg == "2") {
+    port = 2;
+  } else if (arg != "auto") {
+    server.send(400, "text/plain", "Use panelport=auto, panelport=1 or panelport=2.");
+    return;
+  }
+
+  Preferences modbusPrefs;
+  modbusPrefs.begin("modbus", false);
+  bool saved = modbusPrefs.putUChar("panelport", port) > 0;
+  modbusPrefs.end();
+  PanelPortSetting = port;
+  if (!saved) {
+    server.send(500, "text/plain", "Setting applied but could not be saved.");
+    return;
+  }
+  server.send(200, "text/plain", "OK");
+}
+
+// zones=1 or 2. Saved and kept after a restart.
+void webZonesCommand(String arg) {
+  arg.trim();
+  if (arg != "1" && arg != "2") {
+    server.send(400, "text/plain", "Use zones=1 or zones=2.");
+    return;
+  }
+  uint8_t zones = arg.toInt();
+
+  Preferences modbusPrefs;
+  modbusPrefs.begin("modbus", false);
+  bool saved = modbusPrefs.putUChar("zones", zones) > 0;
+  modbusPrefs.end();
+  ZoneCountSetting = zones;
+  if (!saved) {
+    server.send(500, "text/plain", "Setting applied but could not be saved.");
+    return;
+  }
+  server.send(200, "text/plain", "OK");
+}
+
+// hold=<fan speed 0-10>, hold=<fan speed>,pump, hold=<fan speed>,drain or hold=off.
+void webHoldCommand(String arg) {
+  arg.trim();
+  if (arg == "off") {
+    lockVariable();
+    holdValue = -1;
+    unlockVariable();
+    server.send(200, "text/plain", "OK");
+    return;
+  }
+
+  int comma = arg.indexOf(',');
+  String speedText = (comma == -1) ? arg : arg.substring(0, comma);
+  String option = (comma == -1) ? String("") : arg.substring(comma + 1);
+  int speed = speedText.toInt();
+  // Register 0x0031 low byte: fan speed x 0x10, +2 pump on, +1 drain open.
+  int value = speed * 0x10;
+  if (option == "pump") {
+    value += 2;
+  } else if (option == "drain") {
+    value += 1;
+  }
+  if (speed < 0 || speed > 10 || speedText != String(speed) || (comma != -1 && option != "pump" && option != "drain")) {
+    server.send(400, "text/plain", "Use hold=<fan speed 0-10>, hold=<fan speed>,pump, hold=<fan speed>,drain or hold=off.");
+    return;
+  }
+
+  if (MonitorMode) {
+    server.send(409, "text/plain", "Hold not available in monitor mode.");
+    return;
+  }
+  if (PanelPort() == 0) {
+    server.send(409, "text/plain", "Panel port not detected yet.");
+    return;
+  }
+  if (HeaterModeInfo != 0) {
+    server.send(409, "text/plain", "Hold not available while the heater is in use.");
+    return;
+  }
+
+  lockVariable();
+  holdCount = 0;
+  holdStarted = millis();
+  holdValue = value;
+  unlockVariable();
+  server.send(200, "text/plain", "OK");
+}
+
 bool ProcessMessage(uint8_t msgBuffer[], int msgLength, int SerialID) {
   if (msgLength < 4) {  // Skip messages below min length.
     return false;
@@ -481,14 +814,15 @@ bool ProcessMessage(uint8_t msgBuffer[], int msgLength, int SerialID) {
   uint16_t crcraw = (msgBuffer[msgLength - 2] << 8 | msgBuffer[msgLength - 1]);
   uint16_t expectedcrc = modbusCRC(msgBuffer, msgLength - 2);
   if (crcraw == expectedcrc) {
-    if (SerialOutputModbus || UdpLoggingEnabled) {
-      SerialPrintMessage(msgBuffer, msgLength, SerialID);
-    }
+    LogMessage(msgBuffer, msgLength, SerialID);
+    DetectPanelPort(msgBuffer, msgLength, SerialID);
+    DetectUnits(msgBuffer, SerialID);
+    replyPort = SerialID;
 
     // Seperate Processing functions for each message source/destination.
 
     IoTModuleMessageProcess(msgBuffer, msgLength);  // IOT Module
-    // EvapInfoUpdate(msgBuffer, msgLength); //Evap Unit
+    EvapInfoUpdate(msgBuffer, msgLength);           // Evap Unit
     // HeaterInfoUpdate(msgBuffer, msgLength); //Heater Unit
     // Panel1Info(msgBuffer, msgLength); //Control Panel 1
     Panel2Info(msgBuffer, msgLength);  // Control Panel 2.
@@ -498,10 +832,84 @@ bool ProcessMessage(uint8_t msgBuffer[], int msgLength, int SerialID) {
   return false;
 }
 
+// The panel is the only device that sends requests to the IOT module address.
+void DetectPanelPort(uint8_t *msgBuffer, int msgLength, int SerialID) {
+  if (msgBuffer[0] != IOTSLAVEID) {
+    return;
+  }
+  bool readRequest = (msgBuffer[1] == 0x03 && msgLength == 8);
+  bool writeRequest = (msgBuffer[1] == 0x10 && msgLength > 8);  // Write replies are 8 bytes.
+  if (readRequest || writeRequest) {
+    PanelPortDetected = SerialID;
+  }
+}
+
+// The panel sends requests to units that are not installed, so only count replies, which arrive on the other port.
+// Uses the detected port, a wrong panelport setting would make the panel's requests look like replies.
+void DetectUnits(uint8_t *msgBuffer, int SerialID) {
+  if (PanelPortDetected == 0 || SerialID == PanelPortDetected) {
+    return;
+  }
+  bool detectedBefore = EvapDetected || HeaterDetected;
+  if (msgBuffer[1] == 0x03 || msgBuffer[1] == 0x10) {
+    if (msgBuffer[0] == EVAPSLAVEID) {
+      EvapDetected = true;
+    } else if (msgBuffer[0] == HEATERSLAVEID) {
+      HeaterDetected = true;
+    }
+  }
+  if (!detectedBefore) {
+    unitFirstReplyTime = millis();
+  } else if (millis() - unitFirstReplyTime >= UNITDETECTTIME) {
+    UnitDetectionDone = true;
+  }
+}
+
 void EvapInfoUpdate(uint8_t *msgBuffer, int msgLength) {
-  uint8_t evapInfoResponse[] = { 0x02, 0x03, 0x40 };
-  if (checkPattern(msgBuffer, evapInfoResponse, 3)) {
-    // Aircon unit info - Pump State, Active fan mode?
+  // Read replies do not include the register, so keep it from the request.
+  static int readRegister = -1;
+  static int pendingCommand = -1;  // Written by the panel, waiting for the evap unit to confirm.
+
+  if (msgBuffer[0] != 0x02) {
+    return;
+  }
+
+  if (msgBuffer[1] == 0x03) {
+    if (msgLength == 8) {  // Read request.
+      readRegister = (msgBuffer[2] << 8) | msgBuffer[3];
+      return;
+    }
+
+    lockVariable();
+    if (readRegister == 0x0018 && msgLength == EVAPSTATUSSIZE + 5 && msgBuffer[2] == EVAPSTATUSSIZE) {
+      memcpy(evapStatusData, msgBuffer + 3, EVAPSTATUSSIZE);
+      evapStatusCount++;
+      evapStatusTime = millis();
+      evapCommand = (evapStatusData[50] << 8) | evapStatusData[51];  // Register 0x0031
+      evapCommandTime = evapStatusTime;
+      evapState = (evapStatusData[58] << 8) | evapStatusData[59];  // Register 0x0035
+      evapStateTime = evapStatusTime;
+    } else if (readRegister == 0x0035 && msgLength == 7 && msgBuffer[2] == 2) {
+      evapState = (msgBuffer[3] << 8) | msgBuffer[4];
+      evapStateTime = millis();
+    }
+    unlockVariable();
+    readRegister = -1;
+    return;
+  }
+
+  uint8_t commandWrite[] = { 0x02, 0x10, 0x00, 0x31, 0x00, 0x01 };
+  if (msgLength >= 8 && checkPattern(msgBuffer, commandWrite, 6)) {
+    if (msgLength == 11) {  // Write request.
+      pendingCommand = (heldCommand >= 0) ? heldCommand : (msgBuffer[7] << 8) | msgBuffer[8];
+      heldCommand = -1;
+    } else if (msgLength == 8 && pendingCommand >= 0) {  // Confirmed by the evap unit.
+      lockVariable();
+      evapCommand = pendingCommand;
+      evapCommandTime = millis();
+      unlockVariable();
+      pendingCommand = -1;
+    }
   }
 }
 
@@ -527,6 +935,85 @@ void Panel2Info(uint8_t *msgBuffer, int msgLength) {
     Zone2TempInfo = msgBuffer[3];
     unlockVariable();
   }
+}
+
+// Send a message to whichever outputs are enabled - serial, UDP and capture.
+// SerialID is the port it arrived on, 0 = sent by this module.
+void LogMessage(uint8_t *msgBuffer, int msgLength, int SerialID) {
+  if (SerialOutputModbus || UdpLoggingEnabled) {
+    SerialPrintMessage(msgBuffer, msgLength, SerialID);
+  }
+  if (CaptureEnabled) {
+    CaptureFrame(msgBuffer, msgLength, SerialID);
+  }
+}
+
+void CaptureFrame(uint8_t *msgBuffer, int msgLength, int SerialID) {
+  if (msgLength > (int)sizeof(((CapturedFrame *)0)->data)) {
+    return;
+  }
+  portENTER_CRITICAL(&captureMux);
+  CapturedFrame &frame = captureBuffer[captureTotal % CAPTUREFRAMES];
+  frame.seq = captureTotal++;
+  frame.timestamp = millis();
+  frame.serialID = SerialID;
+  frame.length = msgLength;
+  memcpy(frame.data, msgBuffer, msgLength);
+  portEXIT_CRITICAL(&captureMux);
+}
+
+// Output needs 2 characters per byte + null.
+void BytesToHex(uint8_t *data, int length, char *output) {
+  static const char hexDigits[] = "0123456789ABCDEF";
+  for (int i = 0; i < length; i++) {
+    output[i * 2] = hexDigits[data[i] >> 4];
+    output[i * 2 + 1] = hexDigits[data[i] & 0x0F];
+  }
+  output[length * 2] = '\0';
+}
+
+void webCapturePageResponse() {
+  server.sendHeader("Cache-Control", "no-cache");
+  server.send_P(200, "text/html", CAPTURE_PAGE_HTML);
+}
+
+// Optional since=<seq> skips messages already read.
+void webCaptureResponse() {
+  portENTER_CRITICAL(&captureMux);
+  uint32_t total = captureTotal;
+  portEXIT_CRITICAL(&captureMux);
+
+  char line[96];
+  char hex[(MAXMSGSIZE + 2) * 2 + 1];
+  server.setContentLength(CONTENT_LENGTH_UNKNOWN);
+  server.send(200, "application/json", "");
+  snprintf(line, sizeof(line), "{\"enabled\":%s,\"total\":%lu,\"frames\":[", CaptureEnabled ? "true" : "false", (unsigned long)total);
+  server.sendContent(line);
+
+  // Copy one message at a time so the modbus loop is not held up by the network.
+  bool first = true;
+  uint32_t start = (total > CAPTUREFRAMES) ? total - CAPTUREFRAMES : 0;
+  uint32_t since = strtoul(server.arg("since").c_str(), NULL, 10);  // 0 when not used.
+  if (since > start) {
+    start = since;
+  }
+  for (uint32_t seq = start; seq < total; seq++) {
+    CapturedFrame frame;
+    portENTER_CRITICAL(&captureMux);
+    frame = captureBuffer[seq % CAPTUREFRAMES];
+    portEXIT_CRITICAL(&captureMux);
+    if (frame.seq != seq) {
+      continue;  // Overwritten by a newer message during this request.
+    }
+
+    BytesToHex(frame.data, frame.length, hex);
+    snprintf(line, sizeof(line), "%s\n{\"seq\":%lu,\"t\":%lu,\"s\":%u,\"hex\":\"", first ? "" : ",",
+             (unsigned long)frame.seq, (unsigned long)frame.timestamp, frame.serialID);
+    server.sendContent(String(line) + hex + "\"}");
+    first = false;
+  }
+  server.sendContent("\n]}");
+  server.sendContent("");  // End of response.
 }
 
 void SerialPrintMessage(uint8_t *msgBuffer, int msgLength, int SerialID) {
@@ -606,7 +1093,7 @@ void SendIOTModuleStatus() {
                                         0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
                                         0x00, 0x00, 0x00, 0x00, 0x04, 0x00 };
   if (!MonitorMode) {
-    SendMessage(IOTModuleStatusResponse, 39, true);
+    SendMessage(IOTModuleStatusResponse, 39, true, replyPort);
   }
 }
 
@@ -726,7 +1213,7 @@ void SendCommandMessage() {
     0x00, 0x00, 0x00, 0x00, 0x00
   };  // length is 29
   if (!MonitorMode) {
-    SendMessage(IOTCommandMessage, 29, true);
+    SendMessage(IOTCommandMessage, 29, true, replyPort);
   }
 }
 
@@ -743,6 +1230,12 @@ void IoTModuleMessageProcess(uint8_t msgBuffer[], int msgLength) {
   }
 
   if (checkPatternConfirm(msgBuffer, eb1005d80023)) {
+    if (msgLength == 79) {
+      lockVariable();
+      ReadZoneName(msgBuffer + 11, Zone1NameInfo);  // Register 0x05DA
+      ReadZoneName(msgBuffer + 33, Zone2NameInfo);  // Register 0x05E5
+      unlockVariable();
+    }
     return;
   } else if (checkPatternConfirm(msgBuffer, eb1005fb0021)) {
     return;
@@ -751,12 +1244,22 @@ void IoTModuleMessageProcess(uint8_t msgBuffer[], int msgLength) {
   } else if (checkPatternConfirm(msgBuffer, eb1006480004)) {
     return;
   } else if (checkPatternConfirm(msgBuffer, eb10064C0038)) {
+    if (msgLength == 121) {
+      lockVariable();
+      ReadEvapDetails(msgBuffer + 7);  // Register 0x064C
+      unlockVariable();
+    }
     return;
   } else if (checkPatternConfirm(msgBuffer, eb100684002a)) {
     return;
   } else if (checkPatternConfirm(msgBuffer, eb1006ae002a)) {
     return;
   } else if (checkPatternConfirm(msgBuffer, eb1006d80019)) {
+    if (msgLength == 59) {
+      lockVariable();
+      ReadHeaterDetails(msgBuffer + 7);  // Register 0x06D8
+      unlockVariable();
+    }
     return;
   } else if (checkPatternConfirm(msgBuffer, eb1008e50001)) {
     // Get System Power State.
@@ -811,6 +1314,8 @@ void IoTModuleMessageProcess(uint8_t msgBuffer[], int msgLength) {
     uint8_t evapmodereport = EvapModeInfo & 0x0F;  // mask higher bits.
     if (evapmodereport == 0x01) {
       ReportedMode = 2;  // Cooler - standby/off
+    } else if (evapmodereport == 0x03) {
+      ReportedMode = 3;  // Cooler - auto, standby/off
     } else if (evapmodereport == 0x05) {
       ReportedMode = 2;  // Cooler - manual
     } else if (evapmodereport == 0x07) {
@@ -849,10 +1354,19 @@ void IoTModuleMessageProcess(uint8_t msgBuffer[], int msgLength) {
     return;
   }
 
+  // Panel software version, sent when the panel starts. Not acknowledged, the same as before it was read here.
+  static uint8_t panelSoftwareWrite[] = { 0xEB, 0x10, 0x06, 0xF1, 0x00, 0x04, 0x08 };
+  if (msgLength == 17 && checkPattern(msgBuffer, panelSoftwareWrite, 7)) {
+    lockVariable();
+    ReadText(msgBuffer + 7, 8, PanelSoftwareInfo);
+    unlockVariable();
+    return;
+  }
+
   // Match initial request with CRC - 8 Bytes.
   if (checkPattern(msgBuffer, IOTModuleInfoRequest, 8)) {
     if (!MonitorMode) {
-      SendMessage(IOTModuleInfoResponse, 13, true);
+      SendMessage(IOTModuleInfoResponse, 13, true, replyPort);
     }
 
     return;
@@ -869,6 +1383,61 @@ void IoTModuleMessageProcess(uint8_t msgBuffer[], int msgLength) {
   }
 }
 
+// Copy text that is sent in normal order. Output needs length + 1.
+void ReadText(uint8_t *data, int length, char *output) {
+  int i = 0;
+  for (; i < length && data[i] != 0; i++) {
+    output[i] = (data[i] >= 0x20 && data[i] <= 0x7E) ? data[i] : '?';
+  }
+  output[i] = '\0';
+}
+
+uint32_t ReadNumber(uint8_t *data) {
+  return ((uint32_t)data[0] << 24) | ((uint32_t)data[1] << 16) | ((uint32_t)data[2] << 8) | data[3];
+}
+
+// The message has 4 coolers of 28 bytes each: serial number (4), model (14), unknown (2), software version (4), unknown (4).
+// Uses the first with a serial number, the cooler can briefly be in the second position after the panel restarts.
+void ReadEvapDetails(uint8_t *data) {
+  for (int i = 0; i < 4; i++, data += 28) {
+    uint32_t serial = ReadNumber(data);
+    if (serial == 0) {
+      continue;
+    }
+    uint32_t version = ReadNumber(data + 20);  // 200813 = 20R0813
+    snprintf(EvapSerialInfo, sizeof(EvapSerialInfo), "%lu", (unsigned long)serial);
+    ReadText(data + 4, 14, EvapModelInfo);
+    snprintf(EvapSoftwareInfo, sizeof(EvapSoftwareInfo), "%02luR%04lu", (unsigned long)(version / 10000), (unsigned long)(version % 10000));
+    return;
+  }
+}
+
+void ReadHeaterDetails(uint8_t *data) {
+  uint32_t serial = ReadNumber(data + 24);  // Register 0x06E4
+  if (serial == 0) {
+    return;
+  }
+  snprintf(HeaterSerialInfo, sizeof(HeaterSerialInfo), "%lu", (unsigned long)serial);
+  ReadText(data + 8, 16, HeaterModelInfo);  // Register 0x06DC
+  snprintf(HeaterSoftwareInfo, sizeof(HeaterSoftwareInfo), "V%X.%02X", data[30] & 0x0F, data[31]);  // Register 0x06E7, 81 09 = V1.09
+}
+
+// Copy a zone name, each pair of characters is sent in reverse order.
+void ReadZoneName(uint8_t *data, char *name) {
+  int length = 0;
+  for (; length < ZONENAMESIZE; length++) {
+    char c = data[length ^ 1];
+    if (c == 0) {
+      break;
+    }
+    name[length] = (c >= 0x20 && c <= 0x7E) ? c : '?';
+  }
+  while (length > 0 && name[length - 1] == ' ') {
+    length--;
+  }
+  name[length] = '\0';
+}
+
 // Check pattern and send confirmation message in response.
 bool checkPatternConfirm(uint8_t *msgBuffer, uint8_t *checkpattern) {
   // 6 Data Bytes.
@@ -878,7 +1447,7 @@ bool checkPatternConfirm(uint8_t *msgBuffer, uint8_t *checkpattern) {
     }
   }
   if (!MonitorMode) {
-    SendMessage(msgBuffer, 8, false);
+    SendMessage(checkpattern, 8, false, replyPort);  // Pattern includes the CRC.
   }
   return true;
 }
@@ -893,41 +1462,30 @@ bool checkPattern(uint8_t *msgBuffer, uint8_t *checkpattern, int checklength) {
   return true;
 }
 
-void SendMessage(uint8_t *msgBuffer, int length, bool sendcrc) {
-
-  for (uint8_t i = 0; i < length; i++) {
-    SerialA.write(msgBuffer[i]);
-    SerialB.write(msgBuffer[i]);
-  }
-
-  uint16_t crcval = modbusCRC(msgBuffer, length);
-  uint8_t highByte = (crcval >> 8) & 0xFF;
-  uint8_t lowByte = crcval & 0xFF;
+// Port 1 or 2 sends to that side only, 0 sends to both.
+void SendMessage(uint8_t *msgBuffer, int length, bool sendcrc, int port) {
+  uint8_t outBuffer[MAXMSGSIZE + 2];
+  memcpy(outBuffer, msgBuffer, length);
 
   if (sendcrc) {
-    SerialA.write(highByte);
-    SerialB.write(highByte);
-    SerialA.write(lowByte);
-    SerialB.write(lowByte);
+    uint16_t crcval = modbusCRC(msgBuffer, length);
+    outBuffer[length++] = (crcval >> 8) & 0xFF;
+    outBuffer[length++] = crcval & 0xFF;
   }
 
-  if (SerialOutputModbus || UdpLoggingEnabled) {
-    if (sendcrc) {
-      // Create temporary buffer with CRC included
-      uint8_t tempBuffer[MAXMSGSIZE + 2];
-      memcpy(tempBuffer, msgBuffer, length);
-      tempBuffer[length] = highByte;
-      tempBuffer[length + 1] = lowByte;
-      SerialPrintMessage(tempBuffer, length + 2, 0);
-    } else {
-      SerialPrintMessage(msgBuffer, length, 0);
-    }
+  if (port != 2) {
+    SerialA.write(outBuffer, length);
   }
+  if (port != 1) {
+    SerialB.write(outBuffer, length);
+  }
+
+  LogMessage(outBuffer, length, 0);
 }
 
-void SendMessageString(String hexString) {
+// Returns false without sending if there are no hex digits or the message is too long for the buffer.
+bool SendMessageString(String hexString) {
   hexString.trim();
-  bool inHex = false;
   int hexDigits = 0;
   for (int i = 0; i < hexString.length(); i++) {
     if (isHexadecimalDigit(hexString.charAt(i))) {
@@ -935,8 +1493,8 @@ void SendMessageString(String hexString) {
     }
   }
   int hexPairs = (hexDigits + 1) / 2;
-  if (hexPairs > MAXMSGSIZE) {
-    hexPairs = MAXMSGSIZE;
+  if (hexPairs == 0 || hexPairs > MAXMSGSIZE) {
+    return false;
   }
 
   // Create buffer for the message
@@ -963,9 +1521,8 @@ void SendMessageString(String hexString) {
     bufferIndex++;
   }
 
-  if (bufferIndex > 0) {
-    SendMessage(msgBuffer, bufferIndex, true);
-  }
+  SendMessage(msgBuffer, bufferIndex, true, 0);
+  return true;
 }
 
 String getUptimeFormatted() {
@@ -994,162 +1551,74 @@ void wifiClearSaved() {
   LanController::saveWiFiCredentials(empty_string, empty_string);
 }
 
-static const char WIFI_SETUP_HTML[] = R"rawliteral(
-<!DOCTYPE html>
+static const char WIFI_SETUP_HTML[] = R"rawliteral(<!DOCTYPE html>
 <html lang="en">
 <head>
-  <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0"/>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>WiFi Setup</title>
+  <link rel="icon" href="data:,">
   <style>
-    @import url('https://fonts.googleapis.com/css2?family=Share+Tech+Mono&family=Rajdhani:wght@400;600&display=swap');
-
+    /* Same styling as ControlPage.h */
     *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
 
     body {
       min-height: 100vh;
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      background-color: #0a0e1a;
-      background-image:
-        linear-gradient(rgba(0,255,180,0.03) 1px, transparent 1px),
-        linear-gradient(90deg, rgba(0,255,180,0.03) 1px, transparent 1px);
-      background-size: 32px 32px;
-      font-family: 'Rajdhani', sans-serif;
-      color: #c8ffe8;
-    }
-
-    .card {
-      width: 100%;
-      max-width: 400px;
-      margin: 1.5rem;
-      border: 1px solid rgba(0,255,160,0.25);
-      border-radius: 4px;
-      background: rgba(10,20,30,0.85);
-      box-shadow: 0 0 40px rgba(0,255,140,0.08), inset 0 0 60px rgba(0,0,0,0.4);
-      padding: 2.5rem 2rem;
-      animation: fadeUp 0.5s ease both;
-    }
-
-    @keyframes fadeUp {
-      from { opacity: 0; transform: translateY(16px); }
-      to   { opacity: 1; transform: translateY(0); }
-    }
-
-    .logo {
-      font-family: 'Share Tech Mono', monospace;
-      font-size: 0.7rem;
-      letter-spacing: 0.2em;
-      color: rgba(0,255,160,0.45);
-      margin-bottom: 2rem;
-      text-transform: uppercase;
-    }
-
-    h1 {
-      font-size: 1.6rem;
-      font-weight: 600;
-      letter-spacing: 0.08em;
-      text-transform: uppercase;
-      color: #eaffef;
-      margin-bottom: 0.4rem;
-    }
-
-    .subtitle {
-      font-family: 'Share Tech Mono', monospace;
-      font-size: 0.72rem;
-      color: rgba(0,255,160,0.5);
-      letter-spacing: 0.12em;
-      margin-bottom: 2rem;
-    }
-
-    .field {
-      margin-bottom: 1.4rem;
-    }
-
-    label {
-      display: block;
-      font-size: 0.75rem;
-      letter-spacing: 0.18em;
-      text-transform: uppercase;
-      color: rgba(0,255,160,0.6);
-      margin-bottom: 0.5rem;
-      font-family: 'Share Tech Mono', monospace;
-    }
-
-    input {
-      width: 100%;
-      padding: 0.7rem 0.9rem;
-      background: rgba(0,255,140,0.04);
-      border: 1px solid rgba(0,255,140,0.2);
-      border-radius: 3px;
+      padding: 1rem;
+      background: #0a0e1a;
       color: #d6fff0;
-      font-family: 'Share Tech Mono', monospace;
-      font-size: 0.9rem;
-      outline: none;
-      transition: border-color 0.2s, box-shadow 0.2s;
+      color-scheme: dark;
+      font: 1rem/1.4 system-ui, sans-serif;
     }
 
-    input:focus {
-      border-color: rgba(0,255,140,0.6);
-      box-shadow: 0 0 12px rgba(0,255,140,0.12);
+    main {
+      max-width: 460px;
+      margin: 0 auto;
+      padding: 1.5rem 1.25rem;
+      border: 1px solid #1c4a41;
+      border-radius: 6px;
+      background: #0c1620;
     }
 
-    input::placeholder { color: rgba(0,255,140,0.2); }
+    h1 { font-size: 1.4rem; font-weight: 600; }
+    #status { min-height: 1.4em; margin-top: 0.25rem; color: #8dbcab; font-size: 0.9rem; }
+    #status.error { color: #ff9090; }
+    label { display: block; margin: 1.25rem 0 0.4rem; font-weight: 600; }
 
-    button {
+    input, button {
       width: 100%;
-      margin-top: 0.6rem;
-      padding: 0.8rem;
-      background: rgba(0,255,140,0.1);
-      border: 1px solid rgba(0,255,140,0.45);
-      border-radius: 3px;
-      color: #00ff99;
-      font-family: 'Rajdhani', sans-serif;
-      font-size: 1rem;
-      font-weight: 600;
-      letter-spacing: 0.2em;
-      text-transform: uppercase;
-      cursor: pointer;
-      transition: background 0.2s, box-shadow 0.2s;
+      min-height: 44px;
+      padding: 0.5rem 0.75rem;
+      border: 1px solid #27705e;
+      border-radius: 4px;
+      background: #0f2529;
+      color: inherit;
+      font: inherit;
     }
+    input::placeholder { color: #8dbcab; }
 
-    button:hover {
-      background: rgba(0,255,140,0.18);
-      box-shadow: 0 0 20px rgba(0,255,140,0.15);
-    }
+    button { margin-top: 1.5rem; background: #00d98b; border-color: #00d98b; color: #04140e; font-weight: 600; cursor: pointer; }
+    button:hover { background: #2be6a2; }
+    button:focus-visible, input:focus-visible, a:focus-visible { outline: 2px solid #fff; outline-offset: 2px; }
 
-    button:active { transform: scale(0.99); }
-
-    #status {
-      margin-top: 1.2rem;
-      font-family: 'Share Tech Mono', monospace;
-      font-size: 0.75rem;
-      letter-spacing: 0.1em;
-      color: rgba(0,255,140,0.55);
-      min-height: 1.2em;
-      text-align: center;
-    }
+    footer { max-width: 460px; margin: 1rem auto 0; text-align: center; }
+    footer a { display: inline-block; color: #6ee7bf; padding: 0.5rem 0; }
   </style>
 </head>
 <body>
-  <div class="card">
-    <div class="logo">Magiq HVAC IOT</div>
+  <main>
     <h1>WiFi Setup</h1>
-    <p class="subtitle">// configure network access</p>
+    <p id="status" role="status">The module restarts to join the network.</p>
 
-    <div class="field">
-      <label for="ssid">Network SSID</label>
-      <input type="text" id="ssid" name="ssid" placeholder="Enter network name" autocomplete="off" />
-    </div>
-    <div class="field">
-      <label for="passkey">Passkey</label>
-      <input type="password" id="passkey" name="passkey" placeholder="Enter password" />
-    </div>
+    <label for="ssid">Network name (SSID)</label>
+    <input type="text" id="ssid" name="ssid" placeholder="Enter network name" autocomplete="off" autocapitalize="none">
+    <label for="passkey">Password</label>
+    <input type="password" id="passkey" name="passkey" placeholder="Enter password">
 
-    <button onclick="submitWifi()">Connect</button>
-    <div id="status"></div>
-  </div>
+    <button type="button" onclick="submitWifi()">Save and connect</button>
+  </main>
+
+  <footer><a href="/">Back to control page</a></footer>
 
   <script>
     async function submitWifi() {
@@ -1157,13 +1626,14 @@ static const char WIFI_SETUP_HTML[] = R"rawliteral(
       const passkey = document.getElementById('passkey').value;
       const status  = document.getElementById('status');
 
-      if (!ssid) { status.textContent = '// SSID required'; return; }
+      if (!ssid) { status.classList.add('error'); status.textContent = 'Enter the network name.'; return; }
 
-      status.textContent = '// sending credentials...';
+      status.classList.remove('error');
+      status.textContent = 'Saving...';
 
       const body = new URLSearchParams({ ssid, passkey });
 
-		try {
+      try {
         const res = await fetch('/wifiupdate', {
           method: 'POST',
           headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
@@ -1173,12 +1643,12 @@ static const char WIFI_SETUP_HTML[] = R"rawliteral(
         if (res.ok) {
           window.location.href = '/';
         } else {
-          status.style.color = '#ff6060';
-          status.textContent = '// error: ' + res.status;
+          status.classList.add('error');
+          status.textContent = 'Could not save, error ' + res.status + '.';
         }
       } catch (e) {
-        status.style.color = '#ff6060';
-        status.textContent = '// request failed';
+        status.classList.add('error');
+        status.textContent = 'Request failed.';
       }
     }
   </script>
