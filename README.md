@@ -1,7 +1,7 @@
 # MagIQTouch Modbus
 
 This project is an alternative to the official WiFi Module for the MagiqTouch system.  
-It provides local access and control with a simple [REST API](Docs/Api.md).
+It provides local access and control with a built-in [control page](#local-control-page) and a simple [REST API](Docs/Api.md).
 
 ### Home Assistant Integration: 
 [https://github.com/mrhteriyaki/magiqtouch-modbus-esp32-ha](https://github.com/mrhteriyaki/magiqtouch-modbus-esp32-ha)
@@ -26,8 +26,28 @@ It provides local access and control with a simple [REST API](Docs/Api.md).
 The device will then reboot and join the WiFi network with the provided details.  
 (If you enter in the incorrect wifi details, you will need to re-flash with the 'erase all flash' option enabled to clear the saved settings.)
 11. Confirm the device is accessible by browsing to http://esp32-aircon.local/  
-The control page is displayed. Status information in JSON format is available from http://esp32-aircon.local/api, similar to [this example](Docs/Api.md).  
+The [control page](#local-control-page) is displayed. Status information in JSON format is available from http://esp32-aircon.local/api, similar to [this example](Docs/Api.md).  
 
+## Local Control Page
+Browse to http://esp32-aircon.local/ (or the module's IP address) to control the system from a phone or computer, without Home Assistant or an internet connection.
+
+<img src="Images/control-page.png" alt="Control page with mode buttons, zone temperatures and links" width="400">
+
+- **Mode:** Off, Heat, Cool (Manual), Cool (Auto), Fan (External) and Fan (Recycle).
+- **Fan speed:** 1 to 10, for the fan modes and Cool (Manual).
+- **Target temperature:** 0 to 28°C, for Heat and Cool (Auto). Zone 2 has its own target in Heat.
+- **Zones:** Turn each heater zone on or off in Heat. Zone names set on the control panel are used.
+
+Changes are shown as "Waiting for the panel..." until the control panel confirms them, normally about 2 seconds.
+
+Modes for units that are not detected are hidden, use "Show all modes" if a unit is not detected correctly.  
+If your system does not have zoning, set "Heater zones on this system" to 1.
+
+The page also has links to the WiFi setup, network information, [Modbus capture](Docs/Api.md#message-capture), [system information](Docs/Api.md#system-information), and to restart the module.
+
+The page and API have no login, so only connect the module to a network you trust.
+
+## Wiring Diagram
 Wiring diagram for the device:  
 (Note Ethernet boards use alternate pins)  
 
