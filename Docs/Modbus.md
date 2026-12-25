@@ -155,18 +155,56 @@ Information read from the module by Control Panel 1:
 
 | Register | Access | Description | Status |
 |---|---|---|---|
-| `02 58` Low | Read | WiFi status, `00` connected, `21` disconnected | Observed |
-| `02 59` - `02 5A` | Read | WiFi network name, byte pairs reversed | Observed |
+| `02 58` Low | Read | WiFi status, `21` disconnected, `01` connected, `00` connected. Likely `20` = no WiFi and `01` = not connected to the app service. `20` was also seen for a time after a panel restart | Observed |
+| `02 59` - `02 69` | Read | Current WiFi network, see [WiFi setup](#wifi-setup) | Observed |
 | `03 E4` - `03 E5` | Read | Module version | Observed |
 | `03 E6` - `03 E8` | Read | MAC address, byte pairs reversed | Observed |
-| `03 E9` | Read | `00 00`, only when the panel requests 6 registers from `03 E4`. The panel repeats this request about every 2 seconds. It is not answered by the ESP32 module on purpose: after answering it, the panel showed "System modification detected" on its next restart and requested 7 more blocks (`02 59` to `03 83`). Without the reply the panel restarts normally | Unconfirmed |
+| `03 E9` | Read | `00 00`, only when the panel requests 6 registers from `03 E4`. The panel repeats this request about every 2 seconds until it is answered. After it is answered on a panel restart, the panel reads the 7 blocks used for [WiFi setup](#wifi-setup) (`02 59` to `03 83`), then `03 E4` again with 5 registers. The original module answers all of these. An earlier ESP32 version answered only the first and caused "System modification detected" on the next panel restart. The ESP32 module now answers all of them, and the panel restarts without the prompt | Observed |
+
+#### WiFi setup
+Recorded with the original module (version 01.09) while joining it to a network from the panel.
+
+The ESP32 module answers these registers the same way, so its WiFi can be set from the panel.
+- New details are only saved once connected. If it cannot connect within 25 seconds it goes back to the previous network, and reports disconnected for 2 minutes more so the panel does not take it as success. The original module stays disconnected.
+- Networks without a password are not supported.
+- The app account registers are always blank.
+- Disconnecting at the panel clears the saved network and restarts the ESP32, which then turns on its own setup network, the same as a new module.
+
+| Register | Access | Description | Status |
+|---|---|---|---|
+| `02 59` - `02 69` | Read | Current network, a network entry. High byte of the last register is the length of the name | Observed |
+| `02 6A` - `02 7A` | Write | Network selected at the panel, copied from the scan list entry | Observed |
+| `02 7B` - `02 9B` | Write | WiFi password as plain text, byte pairs reversed | Observed |
+| `02 7B` - `02 9B` | Read | Always blank, including after a password is set | Observed |
+| `02 9C` | Write | First network to list. `00 00` for the first page, which also starts a scan, `00 04` for the next | Observed |
+| `02 9D` | Read | Number of networks found, on all pages | Observed |
+| `02 9E` - `02 E1` | Read | Scan list, 4 network entries for the current page, starting at `02 9E`, `02 AF`, `02 C0`, `02 D1`. High byte of the last register in each is likely the signal strength, `D7` = -41 dBm | Observed |
+| `02 E2` - `03 14` | Read | App account email address, byte pairs reversed | Observed |
+| `03 15` - `03 47` | Read | Blank, likely the app account password | Unconfirmed |
+| `03 48` - `03 61` | Read | Unknown, blank | Unconfirmed |
+| `03 62` - `03 82` | Read | Unknown, blank | Unconfirmed |
+| `03 83` - `03 A2` | Read | Unknown, blank | Unconfirmed |
+
+A network entry is 17 registers: the name in 16 registers (32 characters, byte pairs reversed), then one register with a different use in each list.
+
+**Disconnect From Wi-Fi** on the panel writes a blank name to `02 6A`, then a blank password to `02 7B`. Only the first character may be cleared, with the rest of an earlier name still after it. The original module then reports status `21` and a blank network name, and keeps the account email.
+
+With a wrong password the original module stays at status `21` with the new network name, and the panel shows that it could not connect.
+
+Order of messages:
+1. Opening the WiFi setup screen reads 7 blocks: `02 59`, `02 7B`, `02 E2`, `03 15`, `03 48`, `03 62`, `03 83`.
+2. The panel writes `02 9C`, then reads the scan list about 8 seconds later in two parts, `02 9D` (35 registers) and `02 C0` (34 registers).
+3. The panel writes the selected network to `02 6A`, then the password to `02 7B` about 3 seconds later. No other write follows, so the password likely starts the connection.
+4. The panel keeps reading `02 58` about every 5 seconds. The name changed at the first read after the password, and the status changed from `21` to `01` at the next, about 6 seconds after the password.
+
+The app login was not recorded. Recordings of the setup contain the WiFi password and account email, remove them before sharing.
 
 Commands read from the module by Control Panel 1 (`0B 0C` - `0B 18`). X numbers match the names used in the spreadsheet and ESP32 code:
 
 | Register | Name | Description | Status |
 |---|---|---|---|
 | `0B 0C` | X1, X2 | Command number, +1 for each command | Observed |
-| `0B 0D` High | X3 | WiFi signal strength (-dB) | Observed |
+| `0B 0D` High | X3 | WiFi signal strength (-dB), the original module sends `00` now and then | Observed |
 | `0B 0D` Low | X4 | System power, `10` on, `11` off | Observed |
 | `0B 0E` High | X5 | Cooler mode, `42` off, `02` on by fan speed, `22` on by temperature | Observed |
 | `0B 0E` Low | X6 | Evap fan speed, `41` + (speed x 2). Combined with X5 in temperature mode | Observed |
@@ -192,7 +230,7 @@ Information written to the module by Control Panel 1:
 | `06 84` - `06 AD` | Write | Likely coolers 5 to 7, all `00` in recordings | Unconfirmed |
 | `06 AE` - `06 D7` | Write | Likely coolers 8 to 10, all `00` in recordings | Unconfirmed |
 | `06 D8` - `06 F0` | Write | Heater information and settings, see below | |
-| `06 F1` - `06 F4` | Write | Panel software version as text (44R0719), only seen when the panel starts. Not acknowledged by the ESP32 module | Unconfirmed |
+| `06 F1` - `06 F4` | Write | Panel software version as text (44R0719), only seen when the panel starts | Unconfirmed |
 | `08 E5` | Write | Lowest bit = system power. Value increases by `10` for each change made at the panel | Observed |
 
 Cooler information, registers for the first cooler. Add 14 for each of the next coolers. The cooler was briefly in the second position after a panel restart.

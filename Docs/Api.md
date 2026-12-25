@@ -104,7 +104,7 @@ List of available commands, where x is the value.
 | serial=x| on/off| Enables output of Modbus messages to Serial<br>Works with ModBusLogger tool on Serial message mode.|
 | logging=x | 1.2.3.4 / off | Enable UDP stream of modbus messages for logging, supported with ModBusLogger tool.|
 | capture=x | on/off | Record modbus messages in memory, read them from [/capture](#message-capture). On clears any previous messages.|
-| monitor=x | on/off | Only pass messages through and listen, the module does not reply to the panel as the WiFi module. Control commands do not reach the panel until it is turned off. Not saved, off after a restart.|
+| monitor=x | on/off | Only pass messages through and listen, the module does not reply to the panel as the WiFi module. Control commands are refused with error 409 until it is turned off, and any waiting command is dropped. Not saved, off after a restart.|
 | panelport=x | auto/1/2 | Serial port the control panel is wired to, see [Panel direction](#panel-direction). Saved after restart.|
 | zones=x | 1/2 | Number of heater zones on the system, use 1 for systems without zoning. Saved after restart.|
 | hold=x | speed / speed,pump / speed,drain / off | Temporary override of the evap unit, see [Maintenance hold](#maintenance-hold).|
@@ -177,6 +177,7 @@ Use /capture?since=x to only get messages from number x onwards. If total is low
 | hex | Full message including CRC. |
 
 Captures can include the WiFi network name, MAC address and equipment serial numbers. Check them before sharing.
+A WiFi password set at the panel is replaced with zeros, except in monitor mode.
 
 ## Error counters
 Used to find RS485 modules or wiring that drop or corrupt messages. Counting is always on and starts from zero when the module restarts.
@@ -232,3 +233,7 @@ PowerShell scripts in the Tools folder run the system through a series of steps 
 | Test-PanelSync.ps1 | Checks acknowledgements, and that the module stays in sync after restarting it and the control panel, about 10 minutes. |
 | Test-Settings.ps1 | Asks you to change settings at the panel and finds which registers hold them, about 2 minutes for each setting. |
 | Test-PanelTemp.ps1 | Asks you to warm the control panel with a small heater, and checks if register `08 E7` is its temperature sensor, about 11 minutes. |
+| Test-PanelWifi.ps1 | Asks you to set the WiFi from the control panel with a wrong password, disconnect, use the correct password, then restart it, and checks the messages, monitor mode and saved settings. Changes the module's WiFi network. Use -Original to record the same steps with the original module, that log will contain the WiFi password. About 15 minutes. |
+
+Capture-WifiSetup.ps1 is not a test. It turns on monitor mode and records all messages while the original WiFi module is set up, with notes you type along the way. The log can contain the WiFi password.
+It leaves monitor mode on, use monitor=off once the original module is disconnected. On firmware from before WiFi setup from the panel was added restart the module instead, as monitor=off could send an old command to the panel.

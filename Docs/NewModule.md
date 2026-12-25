@@ -31,4 +31,9 @@ If you are prompted for a code, try **7378** (this is the code printed in my man
 ![syscfg6](../Images/setup/syscfg6.jpg)
 
 7. Once the device startup is complete, it should be ready to go.
-Note the WiFi status does not reflect the actual WiFi signal and uses a static code to fake the report.
+
+## WiFi setup from the control panel
+The module's WiFi network can be changed from the panel's MagIQtouch Smart App Setup screen, under WiFi Connection.
+Select the network and enter the password. The settings are only saved if the module can connect, otherwise it goes back to the previous network.
+Disconnect From Wi-Fi clears the saved network and restarts the module, which then broadcasts its own 'ESP32-AIRCON' setup network again.
+The App Account option is for the official app and is not used.

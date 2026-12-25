@@ -12,6 +12,7 @@
 
 #include "NetworkSettings.h"
 #include "PinSettings.h"
+#include "PanelWiFiNetwork.h"
 #include "ControlPage.h"
 #include "CapturePage.h"
 
@@ -38,7 +39,7 @@ int SerialBIndex = 0;
 
 bool SerialOutputModbus = false;
 
-bool MonitorMode = false;
+volatile bool MonitorMode = false;
 
 // UDP Logging - mirrors SerialPrintMessage output to a remote host.
 // Messages are queued here and sent from UdpLogTask so the modbus relay loop is never blocked by the network stack.
@@ -193,8 +194,9 @@ uint8_t x18v = 0x14;  // Zone 1 Temp
 uint8_t IOTModuleInfoRequest[] = { 0xEB, 0x03, 0x03, 0xE4, 0x00, 0x05, 0xD3, 0x70 };
 uint8_t IOTModuleInfoResponse[] = { 0xEB, 0x03, 0x0A, 0x01, 0x09, 0x01, 0x09, 0x70, 0x90, 0x2C, 0x65, 0x27, 0x0B };  // 13 bytes length, does not include CRC (0xA8, 0x11)
 
-// The panel also sends this request for 6 registers (EB 03 03 E4 00 06). It is not answered on purpose, answering it
-// is the likely cause of a "System modification detected" prompt when the panel restarts.
+// The panel also sends this request for 6 registers when it starts, and repeats it until it is answered.
+// The original module replies with the same information followed by 00 00.
+uint8_t IOTModuleInfoRequest6[] = { 0xEB, 0x03, 0x03, 0xE4, 0x00, 0x06, 0x93, 0x71 };
 
 // 0xEB, 0x03, 0x0A, Version, MAC ADDRESS, 0xA8, 0x11
 // Version is 0x01, 0x09, 0x01, 0x09
@@ -315,6 +317,8 @@ void setup() {
   PanelPortSetting = modbusPrefs.getUChar("panelport", 0);
   ZoneCountSetting = modbusPrefs.getUChar("zones", 2);
   modbusPrefs.end();
+
+  PanelWiFiNetwork::Setup();
 
   // Start Modbus Proxy
   xTaskCreatePinnedToCore(ModbusRelayLoop, "ModbusRelayLoop", 16384, NULL, 1, NULL, 1);
@@ -683,6 +687,15 @@ void webCommandResponse() {
     } else if (body.startsWith("hold=")) {
       webHoldCommand(body.substring(5));
       return;
+    } else if (body.startsWith("monitor=")) {
+      webMonitorCommand(body.substring(8));
+      return;
+    }
+
+    // Control commands cannot reach the panel in monitor mode, and must not be left waiting for when it is turned off.
+    if (MonitorMode && !body.startsWith("serial=") && !body.startsWith("logging=") && !body.startsWith("send=")) {
+      server.send(409, "text/plain", "Not available in monitor mode.");
+      return;
     }
 
     lockVariable();
@@ -722,12 +735,6 @@ void webCommandResponse() {
     } else if (body.indexOf("serial=off") != -1) {
       SerialOutputModbus = false;
       Serial.println("Serial Output Disabled");
-    } else if (body.indexOf("monitor=on") != -1) {
-      MonitorMode = true;
-      Serial.println("Monitor Mode On");
-    } else if (body.indexOf("monitor=off") != -1) {
-      MonitorMode = false;
-      Serial.println("Monitor Mode Off");
     } else if (body.startsWith("logging=")) {
       String host = body.substring(8);
       host.trim();
@@ -780,7 +787,7 @@ void webCommandResponse() {
         Serial.println("Target Temp set to " + String(TargetTemp2));
       }
     }
-    sendCommand = true;  // Force command update
+    sendCommand = !MonitorMode;  // Force command update
     unlockVariable();
 
     server.send(200, "text/plain", "OK");
@@ -790,6 +797,33 @@ void webCommandResponse() {
       Serial.println("Failed to send reply to command - no body received.");
     }
   }
+}
+
+// monitor=on only passes messages through. Drops any waiting command and matches the panel's current state,
+// so nothing old is sent when it is turned off.
+void webMonitorCommand(String arg) {
+  arg.trim();
+  if (arg != "on" && arg != "off") {
+    server.send(400, "text/plain", "Use monitor=on or monitor=off.");
+    return;
+  }
+  lockVariable();
+  sendCommand = false;
+  if (initialSyncDone) {
+    SystemPower = (SystemPowerInfo == 1);
+    HeaterZone1 = (Zone1EnabledInfo == 1);
+    HeaterZone2 = (Zone2EnabledInfo == 1);
+    TargetTemp = TargetTempInfo;
+    TargetTemp2 = TargetTemp2Info;
+    SystemMode = ReportedMode;
+    if (ReportedFanSpeed > 0) {
+      FanSpeed = ReportedFanSpeed;
+    }
+  }
+  MonitorMode = (arg == "on");
+  unlockVariable();
+  Serial.println(MonitorMode ? "Monitor Mode On" : "Monitor Mode Off");
+  server.send(200, "text/plain", "OK");
 }
 
 // capture=on clears and starts recording, capture=off stops and keeps the messages.
@@ -1037,6 +1071,13 @@ void Panel2Info(uint8_t *msgBuffer, int msgLength) {
 // Send a message to whichever outputs are enabled - serial, UDP and capture.
 // SerialID is the port it arrived on, 0 = sent by this module.
 void LogMessage(uint8_t *msgBuffer, int msgLength, int SerialID) {
+  // Leave out the WiFi password set at the panel. Monitor mode is for recording the original module, so keeps everything.
+  uint8_t masked[MAXMSGSIZE];
+  if (!MonitorMode && msgBuffer[0] == IOTSLAVEID && PanelWiFiWriteRegister(msgBuffer, msgLength) == PANELWIFI_PASSWORD) {
+    memcpy(masked, msgBuffer, msgLength);
+    memset(masked + 7, 0, msgLength - 7);
+    msgBuffer = masked;
+  }
   if (SerialOutputModbus || UdpLoggingEnabled) {
     SerialPrintMessage(msgBuffer, msgLength, SerialID);
   }
@@ -1176,22 +1217,57 @@ static uint16_t modbusCRC(uint8_t *buffer, uint16_t buffer_length) {
   return (crc_hi << 8 | crc_lo);
 }
 
-uint8_t IOTModuleStatusRequest[] = { 0xEB, 0x03, 0x02, 0x58, 0x00, 0x12, 0x53, 0x66 };
-void SendIOTModuleStatus() {
-  uint8_t wifi = 0x21;  // WiFI Connected 00, Disconnected = 21
-  if (WiFi.status() == WL_CONNECTED) {
-    wifi = 0x0;
+// WiFi status and setup screens on the panel. Returns true if the message was for these.
+bool PanelWiFiProcess(uint8_t *msgBuffer, int msgLength) {
+  static PanelWiFiState state;  // Modbus task only.
+  static char selected[PANELWIFI_NAMESIZE + 1] = "";
+  static bool selectedBlank = false;
+  static int listStart = 0;
+
+  if (msgBuffer[0] != IOTSLAVEID) {
+    return false;
   }
 
-  uint8_t IOTModuleStatusResponse[] = { 0xEB,
-                                        0x03, 0x24, 0x00, wifi, 0x52, 0x4D, 0x32, 0x48,
-                                        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-                                        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-                                        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-                                        0x00, 0x00, 0x00, 0x00, 0x04, 0x00 };
-  if (!MonitorMode) {
-    SendMessage(IOTModuleStatusResponse, 39, true, replyPort);
+  int writeRegister = PanelWiFiWriteRegister(msgBuffer, msgLength);
+  if (writeRegister != 0) {
+    if (MonitorMode) {
+      return true;
+    }
+    SendMessage(msgBuffer, 6, true, replyPort);  // Confirmation is the start of the request.
+
+    if (writeRegister == PANELWIFI_SCAN) {
+      listStart = (msgBuffer[7] << 8) | msgBuffer[8];
+      if (listStart == 0) {
+        PanelWiFiNetwork::Scan();
+      }
+    } else if (writeRegister == PANELWIFI_SELECTED) {
+      PanelWiFiReadText(msgBuffer + 7, PANELWIFI_NAMESIZE, selected);
+      selectedBlank = (selected[0] == '\0');
+    } else {
+      // The password is the last message of the setup.
+      char password[PANELWIFI_PASSWORDSIZE + 1];
+      PanelWiFiReadText(msgBuffer + 7, PANELWIFI_PASSWORDSIZE, password);
+      if (selectedBlank && password[0] == '\0') {
+        PanelWiFiNetwork::Disconnect();  // Disconnect from Wi-Fi on the panel sends both blank.
+      } else {
+        PanelWiFiNetwork::Join(selected, password);
+      }
+      selected[0] = '\0';
+      selectedBlank = false;
+    }
+    return true;
   }
+
+  uint8_t reply[MAXMSGSIZE];
+  PanelWiFiNetwork::GetState(state);
+  int length = PanelWiFiReadReply(state, listStart, msgBuffer, msgLength, reply, sizeof(reply));
+  if (length == 0) {
+    return false;
+  }
+  if (!MonitorMode) {
+    SendMessage(reply, length, true, replyPort);
+  }
+  return true;
 }
 
 void UpdateCommandMessage() {
@@ -1459,12 +1535,15 @@ void IoTModuleMessageProcess(uint8_t msgBuffer[], int msgLength) {
     return;
   }
 
-  // Panel software version, sent when the panel starts. Not acknowledged, the same as before it was read here.
+  // Panel software version, sent when the panel starts.
   static uint8_t panelSoftwareWrite[] = { 0xEB, 0x10, 0x06, 0xF1, 0x00, 0x04, 0x08 };
   if (msgLength == 17 && checkPattern(msgBuffer, panelSoftwareWrite, 7)) {
     lockVariable();
     ReadText(msgBuffer + 7, 8, PanelSoftwareInfo);
     unlockVariable();
+    if (!MonitorMode) {
+      SendMessage(msgBuffer, 6, true, replyPort);  // Confirmation is the start of the request.
+    }
     return;
   }
 
@@ -1475,10 +1554,15 @@ void IoTModuleMessageProcess(uint8_t msgBuffer[], int msgLength) {
     }
 
     return;
-  } else if (checkPattern(msgBuffer, IOTModuleStatusRequest, 8)) {
+  } else if (checkPattern(msgBuffer, IOTModuleInfoRequest6, 8)) {
     if (!MonitorMode) {
-      SendIOTModuleStatus();
+      uint8_t response[15] = { 0 };
+      memcpy(response, IOTModuleInfoResponse, 13);
+      response[2] = 0x0C;
+      SendMessage(response, 15, true, replyPort);
     }
+    return;
+  } else if (PanelWiFiProcess(msgBuffer, msgLength)) {
     return;
   } else if (checkPattern(msgBuffer, IOTModuleCommandRequest, 8)) {
     if (!MonitorMode) {
