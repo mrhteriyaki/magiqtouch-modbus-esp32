@@ -25,7 +25,7 @@ public:
 private:
   static constexpr const char* softAPpassword = "ExtraTasty123!";
 
-  static constexpr bool OTA_ENABLED = true; //Set to true to enable updates over WiFi from Arduino IDE
+  static constexpr bool OTA_ENABLED = false; //Set to true to enable updates over WiFi from Arduino IDE
   static constexpr char OTA_PASSWORD[] = "Otppass1234!";
   
   static Preferences prefs;
