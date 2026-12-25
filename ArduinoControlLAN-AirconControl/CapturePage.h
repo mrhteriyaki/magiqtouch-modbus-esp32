@@ -1,7 +1,7 @@
 #pragma once
 
 // Modbus debugging page, served at /modbus.
-// Starts and stops the message capture with /command and shows the messages from /capture.
+// Starts and stops the message capture with /command and shows the messages from /capture. Error counters are from /errors.
 static const char CAPTURE_PAGE_HTML[] = R"rawliteral(<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -41,6 +41,9 @@ static const char CAPTURE_PAGE_HTML[] = R"rawliteral(<!DOCTYPE html>
     #message { min-height: 1.4em; margin-top: 0.25rem; color: #8dbcab; font-size: 0.9rem; }
     #message.error { color: #ff9090; }
 
+    #errors { margin-top: 0.5rem; color: #8dbcab; font-size: 0.85rem; list-style: none; }
+    #errors .high { color: #ff9090; font-weight: 600; }
+
     .tools { display: flex; flex-wrap: wrap; gap: 0.5rem; margin: 1rem 0; }
     button, select {
       min-height: 44px;
@@ -74,6 +77,7 @@ static const char CAPTURE_PAGE_HTML[] = R"rawliteral(<!DOCTYPE html>
   <main>
     <header><h1>Modbus Capture</h1><a href="/">Control page</a></header>
     <p id="message" role="status">Connecting...</p>
+    <ul id="errors" aria-label="Receive errors since the module started"></ul>
 
     <div class="tools">
       <button type="button" id="toggle" disabled>Start capture</button>
@@ -93,6 +97,9 @@ static const char CAPTURE_PAGE_HTML[] = R"rawliteral(<!DOCTYPE html>
   <script>
     const POLL_MS = 1000;
     const MAX_ROWS = 2000;
+    const ERRORS_POLLS = 5;       // Update the error counters every 5th poll.
+    const HIGH_ERROR_PERCENT = 2;
+    const MIN_COUNT = 100;        // Messages needed before showing a high error rate.
     const DEVICES = {
       0x02: 'Evap unit', 0x8C: 'Heater or zone control', 0x8D: 'Heater unit', 0x97: 'Control panel 2',
       0xD4: 'Zone control', 0xD5: 'Zone control', 0xD6: 'Zone control', 0xEB: 'WiFi module'
@@ -106,6 +113,7 @@ static const char CAPTURE_PAGE_HTML[] = R"rawliteral(<!DOCTYPE html>
     let connected = false;
     let failures = 0;
     let panelPort = 0;
+    let polls = 0;
     let error = '';
     let busy = false;
 
@@ -183,7 +191,31 @@ static const char CAPTURE_PAGE_HTML[] = R"rawliteral(<!DOCTYPE html>
       return response.json();
     }
 
+    async function updateErrors() {
+      const counts = await getJson('/errors');
+      const lines = [];
+      const add = (text, percent, total) => {
+        const high = total >= MIN_COUNT && percent >= HIGH_ERROR_PERCENT;
+        const line = document.createElement('li');
+        line.textContent = text + (high ? ' - high, check the RS485 module and wiring' : '');
+        line.classList.toggle('high', high);
+        lines.push(line);
+      };
+      for (const port of [1, 2]) {
+        const messages = counts['port' + port + '_messages'];
+        const errors = counts['port' + port + '_errors'];
+        const percent = counts['port' + port + '_error_percent'];
+        const side = !counts.panel_port ? '' : port === counts.panel_port ? ' (panel)' : ' (unit side)';
+        add('Port ' + port + side + ': ' + messages + ' messages, ' + errors + ' errors (' + percent + '%)', percent, messages + errors);
+      }
+      add('Unit requests: ' + counts.unit_requests + ', ' + counts.unit_no_reply + ' without a reply (' + counts.unit_no_reply_percent + '%)',
+        counts.unit_no_reply_percent, counts.unit_requests);
+      if (!counts.counting) add('Error counting is paused while serial output is on.', 0, 0);
+      $('errors').replaceChildren(...lines);
+    }
+
     async function update() {
+      if (polls++ % ERRORS_POLLS === 0) await updateErrors();
       if (!panelPort) panelPort = (await getJson('/raw')).panel_port;
       let capture = await getJson('/capture?since=' + next);
       if (capture.total < next) {   // Restarted by another page or a module restart.

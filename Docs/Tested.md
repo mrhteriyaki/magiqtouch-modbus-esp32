@@ -11,9 +11,8 @@
 ## Known Limitations  
 - Refrigerated Cooling not tested or supported.  
 - Zones 3 & 4 not implemented. (Values are likely next in order from existing zone data)  
-- Zone 1 temp sensor does not report correctly on non-temperature target modes  
-  (Incorrectly reports temperature on app when using Fan modes or Cooler mode by fan speed).  
-  Temp reporting issue occur with official module and app, not a limitation of this project.  
+- The official module and app only update the Zone 1 temperature while using a temperature target.  
+  This project reads the control panel's sensor directly, so it updates in every mode.  
 - Has only been tested with controller version R719.  
 - WiFi controller status on control panel does not reflect actual ESP WiFi signal strength.  
 - This project does not support the RF 'Wireless' Magiqtouch Controller as they do not support the official WiFi module.  

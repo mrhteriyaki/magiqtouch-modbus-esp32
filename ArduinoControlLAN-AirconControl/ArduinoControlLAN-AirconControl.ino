@@ -73,6 +73,19 @@ volatile bool CaptureEnabled = false;
 uint32_t captureTotal = 0;
 portMUX_TYPE captureMux = portMUX_INITIALIZER_UNLOCKED;
 
+// Error counters - read with GET /errors, used to identify faulty RS485 modules or wiring.
+// Only written by the modbus task. Not counted while serial output is on, printing holds up the relay and causes errors.
+#define MINMSGSIZE 4
+struct PortCounters {
+  volatile uint32_t messages;  // Valid messages received.
+  volatile uint32_t errors;    // Received data discarded without a valid CRC.
+  volatile uint32_t stray;     // Same, but too short to be a message.
+  bool firstSkipped;
+};
+PortCounters portCounters[3];         // Index is the port, 0 not used.
+volatile uint32_t unitRequests = 0;   // Panel requests to the installed units.
+volatile uint32_t unitNoReply = 0;    // Not answered before the panel's next message.
+
 // Direction - which serial port (1 or 2) the control panel is wired to.
 // Detected from the panel's messages to the IOT module, unless set with panelport=1 or panelport=2.
 #define IOTSLAVEID 0xEB
@@ -131,7 +144,7 @@ uint8_t HeaterModeInfo = 0x0;
 uint8_t HeaterFanSpeedInfo = 0x0;
 uint8_t Zone1EnabledInfo = 0x0;
 uint8_t Zone2EnabledInfo = 0x0;
-uint8_t Zone1TempInfo = 0x0;
+uint16_t Zone1TempInfo = 0;  // Tenths of a degree.
 uint8_t Zone2TempInfo = 0x0;
 uint8_t TargetTempInfo = 0x0;
 uint8_t TargetTemp2Info = 0x0;
@@ -333,6 +346,7 @@ void WebServerTask(void *parameter) {
   server.on("/command", HTTP_POST, webCommandResponse);
   server.on("/network", HTTP_GET, NetworkInfoResponse);
   server.on("/capture", HTTP_GET, webCaptureResponse);
+  server.on("/errors", HTTP_GET, webErrorsResponse);
   server.on("/modbus", HTTP_GET, webCapturePageResponse);
 
   //WiFi Setup.
@@ -416,6 +430,51 @@ void RelayByte(HardwareSerial &outputSerial, uint8_t *buffer, int index, int ser
   outputSerial.write(outByte);
 }
 
+// Received data is being discarded without a valid message.
+void CountDiscarded(int length, int serialPort) {
+  PortCounters &port = portCounters[serialPort];
+  if (SerialOutputModbus) {
+    return;
+  }
+  if (length < MINMSGSIZE) {
+    port.stray = port.stray + 1;
+  } else if (port.messages == 0 && !port.firstSkipped) {
+    port.firstSkipped = true;  // The module can start part way through a message.
+  } else {
+    port.errors = port.errors + 1;
+  }
+}
+
+// Count a valid message, and check that installed units reply to the panel.
+void CountMessage(uint8_t *msgBuffer, int serialPort) {
+  static uint8_t pendingUnit = 0;  // Unit the panel is waiting on, 0 = none.
+
+  if (SerialOutputModbus) {
+    pendingUnit = 0;
+    return;
+  }
+  portCounters[serialPort].messages = portCounters[serialPort].messages + 1;
+
+  if (PanelPortDetected == 0) {
+    return;
+  }
+  uint8_t unit = msgBuffer[0];
+  if (serialPort != PanelPortDetected) {
+    if (unit == pendingUnit) {
+      pendingUnit = 0;
+    }
+    return;
+  }
+  if (pendingUnit != 0) {
+    unitNoReply = unitNoReply + 1;
+  }
+  bool installed = (unit == EVAPSLAVEID && EvapDetected) || (unit == HEATERSLAVEID && HeaterDetected);
+  pendingUnit = installed ? unit : 0;
+  if (installed) {
+    unitRequests = unitRequests + 1;
+  }
+}
+
 void relaySerial(HardwareSerial &inputSerial, HardwareSerial &outputSerial, uint8_t *buffer, int &index, unsigned long &previousMillis, int serialPort) {
   while (inputSerial.available()) {
     uint8_t incomingByte = inputSerial.read();
@@ -423,6 +482,7 @@ void relaySerial(HardwareSerial &inputSerial, HardwareSerial &outputSerial, uint
     // Gap Threshold of time between last byte, mark as message complete.
     unsigned long currentMillis = millis();
     if (index > 0 && currentMillis - previousMillis > GAPTHRESHOLD) {
+      CountDiscarded(index, serialPort);
       index = 0;
     }
     previousMillis = currentMillis;  // Save current time byte is received.
@@ -431,6 +491,7 @@ void relaySerial(HardwareSerial &inputSerial, HardwareSerial &outputSerial, uint
       if (SerialOutputModbus) {
         Serial.println("ERROR: Buffer limit reach - MAXMSGSIZE limit is a problem. Resync triggered.");
       }
+      CountDiscarded(index, serialPort);
       index = 0;
     }
 
@@ -438,6 +499,7 @@ void relaySerial(HardwareSerial &inputSerial, HardwareSerial &outputSerial, uint
     buffer[index++] = incomingByte;
     RelayByte(outputSerial, buffer, index, serialPort);
     if (ProcessMessage(buffer, index, serialPort)) {
+      CountMessage(buffer, serialPort);
       index = 0;
     }
   }
@@ -464,7 +526,7 @@ void webStatusResponse() {
   hvacJson["heater_therm_temp"] = ThermisterTempInfo;
   hvacJson["heater_zone1_enabled"] = Zone1EnabledInfo;
   hvacJson["heater_zone2_enabled"] = Zone2EnabledInfo;
-  hvacJson["zone1_temp_sensor"] = Zone1TempInfo;
+  hvacJson["zone1_temp_sensor"] = Zone1TempInfo / 10.0;
   hvacJson["zone2_temp_sensor"] = Zone2TempInfo;
   hvacJson["panel_command_count"] = CommandInfo;
   hvacJson["automatic_clean_running"] = AutomaticCleanRunning;
@@ -547,6 +609,41 @@ void webDebugResponse() {
     hvacJson["maintenance_hold_count"] = holdCount;
   }
 
+  unlockVariable();
+
+  serializeJsonPretty(hvacJson, jsonstring);
+  server.send(200, "application/json", jsonstring);
+}
+
+// Percentage with one decimal place.
+double ErrorPercent(uint32_t errors, uint32_t total) {
+  return (total == 0) ? 0 : round(errors * 1000.0 / total) / 10.0;
+}
+
+void webErrorsResponse() {
+  uint32_t errors1 = portCounters[1].errors;
+  uint32_t messages1 = portCounters[1].messages;
+  uint32_t errors2 = portCounters[2].errors;
+  uint32_t messages2 = portCounters[2].messages;
+  uint32_t noReply = unitNoReply;
+  uint32_t requests = unitRequests;
+
+  lockVariable();
+  hvacJson.clear();
+  hvacJson["uptime"] = getUptimeFormatted();
+  hvacJson["counting"] = !SerialOutputModbus;
+  hvacJson["panel_port"] = PanelPort();
+  hvacJson["port1_messages"] = messages1;
+  hvacJson["port1_errors"] = errors1;
+  hvacJson["port1_error_percent"] = ErrorPercent(errors1, messages1 + errors1);
+  hvacJson["port1_stray"] = portCounters[1].stray;
+  hvacJson["port2_messages"] = messages2;
+  hvacJson["port2_errors"] = errors2;
+  hvacJson["port2_error_percent"] = ErrorPercent(errors2, messages2 + errors2);
+  hvacJson["port2_stray"] = portCounters[2].stray;
+  hvacJson["unit_requests"] = requests;
+  hvacJson["unit_no_reply"] = noReply;
+  hvacJson["unit_no_reply_percent"] = ErrorPercent(noReply, requests);
   unlockVariable();
 
   serializeJsonPretty(hvacJson, jsonstring);
@@ -807,7 +904,7 @@ void webHoldCommand(String arg) {
 }
 
 bool ProcessMessage(uint8_t msgBuffer[], int msgLength, int SerialID) {
-  if (msgLength < 4) {  // Skip messages below min length.
+  if (msgLength < MINMSGSIZE) {  // Skip messages below min length.
     return false;
   }
   // CRC Message Validation
@@ -1308,7 +1405,15 @@ void IoTModuleMessageProcess(uint8_t msgBuffer[], int msgLength) {
     Zone1EnabledInfo = msgBuffer[80] & 1;         // Zone 1 Enabled (LSB)
     Zone2EnabledInfo = (msgBuffer[80] >> 1) & 1;  // Zone 2 Enabled (2nd LSB)
     // Zone2EnabledInfo = msgBuffer[82];  //Zone 2 Enabled
-    Zone1TempInfo = msgBuffer[87];
+
+    // Control panel 1's own sensor, in tenths of a degree. Updates in every mode, including off.
+    // Byte 87 only updates while using a temperature target, so it is only used if the sensor value is not usable.
+    uint16_t panelTemp = (msgBuffer[9] << 8 | msgBuffer[10]);
+    if (panelTemp > 0 && panelTemp <= 600) {
+      Zone1TempInfo = panelTemp;
+    } else {
+      Zone1TempInfo = msgBuffer[87] * 10;  // Whole degrees.
+    }
 
     // Derived state for reporting only. Must not touch command variables.
     uint8_t evapmodereport = EvapModeInfo & 0x0F;  // mask higher bits.

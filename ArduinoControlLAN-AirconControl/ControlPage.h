@@ -242,7 +242,7 @@ static const char CONTROL_PAGE_HTML[] = R"rawliteral(<!DOCTYPE html>
         const on = !!current(key);
         $(key).hidden = zone > zones || !known && mode !== HEAT && (zone === 2 || mode !== COOL_AUTO);
         $(key + '-name').textContent = name;
-        $(key + '-now').textContent = known ? 'Now ' + temperature + '\u00B0C' : '';
+        $(key + '-now').textContent = known ? 'Now ' + (zone === 1 ? temperature.toFixed(1) : temperature) + '\u00B0C' : '';
         $(key + '-toggle').hidden = mode !== HEAT || zones === 1;
         $(key + '-toggle').textContent = on ? 'On' : 'Off';
         $(key + '-toggle').setAttribute('aria-pressed', on);

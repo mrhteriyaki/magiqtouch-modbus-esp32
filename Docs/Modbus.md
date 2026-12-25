@@ -227,7 +227,7 @@ System status written to the module by Control Panel 1 (`08 E6` - `09 17`, older
 
 | Register | Name | Description | Status |
 |---|---|---|---|
-| `08 E7` | x9, x10 | Likely a temperature x 10, `00 C4` = 19.6. Drops while the cooler runs, follows `03 21` sent to `FE` | Unconfirmed |
+| `08 E7` | x9, x10 | Control Panel 1 temperature sensor x 10, `00 C4` = 19.6. Updates in every mode, including off. Confirmed by warming the panel with [Test-PanelTemp.ps1](../Tools/Test-PanelTemp.ps1) | Observed |
 | `08 E8` High | x11 | `01` during automatic cleaning and also during a pad flush | Observed |
 | `08 E8` Low | x12 | Evap mode (low digit): `1` cooler manual off, `3` cooler auto off, `4` pad flush, `5` cooler manual, `7` cooler auto, `9` external fan, `0` heater. Keeps the last mode when off, matches Last Running State on the panel. High digit bit `80`, see the evap unit `01` flag. Bit `10` is on while the cooler's quiet mode is on, also with the system off | Observed |
 | `08 E9` | x13, x14 | Last digit is the evap fan speed set by the panel, actual speed is evap unit `00 35`. In cooler auto the digits before it are the temperature target, `01 23` = target 18 (`12`), speed 3 | Observed |
@@ -240,7 +240,7 @@ System status written to the module by Control Panel 1 (`08 E6` - `09 17`, older
 | `09 07` Low | x74 | Temperature target x 4, same as `09 06` | Observed |
 | `09 0A` Low | x80 | Zones enabled, lowest bit zone 1, second bit zone 2 | Observed |
 | `09 0B` Low | x82 | Possibly the zone in use, `01` while changing the zone 1 maximum fan speed, `02` for zone 2 | Unconfirmed |
-| `09 0E` High | x87 | Zone 1 temperature sensor, only updates when system is on | Observed |
+| `09 0E` High | x87 | Zone 1 temperature, only updates while using a temperature target and keeps the last value after. `9D` (157) = no reading yet. Use `08 E7` instead | Observed |
 | `09 0E` Low | x88 | Zone 1 temperature target | Observed |
 | `09 0F` High | x89 | Zone 2 temperature sensor | Unconfirmed |
 | `09 0F` Low | x90 | Zone 2 temperature target | Observed |
@@ -253,4 +253,4 @@ System status written to the module by Control Panel 1 (`08 E6` - `09 17`, older
 | F4 | `00 05` | Read | Only seen during system installation | Unconfirmed |
 | FA | `01 C1` - `01 C7` | Read | Seen after CP1 startup | Unconfirmed |
 | FE | `03 1F` | Write | Temperature target x 10, `00 B4` = 18.0 | Observed |
-| FE | `03 21` | Write | Likely a temperature x 10, same as `08 E7` sent to the WiFi module | Unconfirmed |
+| FE | `03 21` | Write | Control Panel 1 temperature sensor x 10, same as `08 E7` sent to the WiFi module | Observed |

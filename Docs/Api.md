@@ -21,7 +21,7 @@ Example of returned output.
   "heater_therm_temp": 16,
   "heater_zone1_enabled": 0,
   "heater_zone2_enabled": 0,
-  "zone1_temp_sensor": 157,
+  "zone1_temp_sensor": 21.6,
   "zone2_temp_sensor": 20,
   "panel_command_count": 0,
   "automatic_clean_running": 0
@@ -35,7 +35,9 @@ Details that rarely change, such as names and serial numbers, are at [/systeminf
 ### Status field notes
 | Field | Note | Status |
 |-----------|-----------------|-----------|
-| zone1_temp_sensor | 157 means the panel has no reading, seen while the system is off. Treat it as unknown, not a temperature. | Observed |
+| zone1_temp_sensor | The primary control panel's own sensor, in steps of 0.1 degrees. A whole number has no decimal, EG: 22. Updates in every mode, including off. | Observed |
+| zone1_temp_sensor | Older firmware used a value that only updates while using a temperature target. On that firmware 157 means no reading, treat it as unknown, not a temperature. | Observed |
+| zone2_temp_sensor | Whole degrees only, the second control panel does not send a decimal. | Observed |
 | evap_mode | Bit 0x10 is set while the cooler's quiet mode is on, also with the system off. | Observed |
 | evap_fanspeed | Reads the limited speed while quiet mode is limiting the fan, not the speed requested. | Reported |
 | automatic_clean_running | Also 1 during a pad flush. | Observed |
@@ -102,6 +104,7 @@ List of available commands, where x is the value.
 | serial=x| on/off| Enables output of Modbus messages to Serial<br>Works with ModBusLogger tool on Serial message mode.|
 | logging=x | 1.2.3.4 / off | Enable UDP stream of modbus messages for logging, supported with ModBusLogger tool.|
 | capture=x | on/off | Record modbus messages in memory, read them from [/capture](#message-capture). On clears any previous messages.|
+| monitor=x | on/off | Only pass messages through and listen, the module does not reply to the panel as the WiFi module. Control commands do not reach the panel until it is turned off. Not saved, off after a restart.|
 | panelport=x | auto/1/2 | Serial port the control panel is wired to, see [Panel direction](#panel-direction). Saved after restart.|
 | zones=x | 1/2 | Number of heater zones on the system, use 1 for systems without zoning. Saved after restart.|
 | hold=x | speed / speed,pump / speed,drain / off | Temporary override of the evap unit, see [Maintenance hold](#maintenance-hold).|
@@ -115,7 +118,8 @@ Additional endpoints are:
 | /systeminfo | Models, serial numbers, versions and names in JSON format, see [System information](#system-information). |
 | /raw | Raw output from the primary information modbus message sent from the panel to the IOT module, evap unit status and diagnostic values. |
 | /capture | Modbus messages recorded with capture=on. |
-| /modbus | Page to start, stop and view the message capture in a web browser. |
+| /errors | Modbus message and error counts for each port, see [Error counters](#error-counters). |
+| /modbus | Page to view the error counters, and start, stop and view the message capture in a web browser. |
 | /wifi | WiFi Configuration Setup Page |
 | /network | Network information |
 | /wifiupdate | Used by the wifi page to save WiFi settings to the device. |
@@ -174,6 +178,27 @@ Use /capture?since=x to only get messages from number x onwards. If total is low
 
 Captures can include the WiFi network name, MAC address and equipment serial numbers. Check them before sharing.
 
+## Error counters
+Used to find RS485 modules or wiring that drop or corrupt messages. Counting is always on and starts from zero when the module restarts.
+The counters are shown on the Modbus Capture page at /modbus, or read them from /errors.
+
+| Value | Description |
+|-----------|-----------------|
+| uptime | Time since the module started, and the counters were cleared. |
+| counting | false while serial=on. Printing the messages slows the relay enough to cause errors, so they are not counted. |
+| panel_port | Serial port in use for the control panel, the other port is the unit side. 0 = not detected yet. |
+| port1_messages<br>port2_messages | Valid messages received on the port. |
+| port1_errors<br>port2_errors | Times data was received but discarded, as it did not make a valid message. Several damaged messages close together count as one. |
+| port1_error_percent<br>port2_error_percent | Errors as a percentage of messages and errors. |
+| port1_stray<br>port2_stray | 1 to 3 bytes received on their own, too short to be a message. Not included in the errors. |
+| unit_requests | Panel requests to the evap and heater units, once the unit has been detected. |
+| unit_no_reply<br>unit_no_reply_percent | Requests where no valid reply arrived before the panel's next message. |
+
+- Errors on one port point to the RS485 module or wiring on that port. If both are high check the power supply and ground.
+- unit_no_reply without errors on either port can mean the unit side module is not sending correctly, or the unit is turned off.
+- A message that is lost completely is only noticed as a missing reply. A module that does not send correctly to the panel is not detected.
+- A few errors are normal. The page highlights 2% or more after 100 messages, this is a starting point and has not been measured against known faulty modules.
+
 ## Panel direction
 The control panel can be wired to either serial port. The module detects which one from the panel's messages to the WiFi module, so this normally does not need to be set.
 Use panelport=1 or panelport=2 to set it manually, or panelport=auto to go back to detection.
@@ -206,3 +231,4 @@ PowerShell scripts in the Tools folder run the system through a series of steps 
 | Test-Hold.ps1 | Maintenance hold, about 6 minutes. |
 | Test-PanelSync.ps1 | Checks acknowledgements, and that the module stays in sync after restarting it and the control panel, about 10 minutes. |
 | Test-Settings.ps1 | Asks you to change settings at the panel and finds which registers hold them, about 2 minutes for each setting. |
+| Test-PanelTemp.ps1 | Asks you to warm the control panel with a small heater, and checks if register `08 E7` is its temperature sensor, about 11 minutes. |
