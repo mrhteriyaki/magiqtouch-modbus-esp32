@@ -13,7 +13,7 @@
 #define ETH_PHY_POWER -1
 #define ETH_CLK_MODE ETH_CLOCK_GPIO0_IN
 
-#define USING_WIRED_ETHERNET 1 //Set to 0 for the normal ESP32 modules. Set to 1 when using the Ethernet ESP32 module from Wireless Tag (WT32-ETH01).
+#define USING_WIRED_ETHERNET 0 //Set to 0 for the normal ESP32 modules. Set to 1 when using the Ethernet ESP32 module from Wireless Tag (WT32-ETH01).
 
 class LanController {
 public:
