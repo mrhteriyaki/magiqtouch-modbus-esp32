@@ -19,7 +19,7 @@ class LanController {
 public:
   static void Setup();
   static void saveWiFiCredentials(String& ssid, String& password);
-	static void loadWiFiCredentials(String &ssid, String &password);
+  static void loadWiFiCredentials(String &ssid, String &password);
 
   static constexpr char  NET_HOSTNAME[] = "ESP32-AIRCON"; //Used for DHCP lease and mDNS discovery.
 private:
