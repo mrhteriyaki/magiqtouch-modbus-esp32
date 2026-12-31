@@ -1,35 +1,15 @@
 # MagIQTouch Modbus
 
-This project is an alternative to the official WiFi Module for the MagiqTouch system.  
-It provides local access and control with a built-in [control page](#local-control-page) and a simple [REST API](Docs/Api.md).
+An ESP32 WiFi interface for Seeley MagIQtouch evaporative coolers and gas heaters, including Breezair and Braemar units.  
+This project is an alternative to the official WiFi Module, providing local access and control with a built-in [control page](#local-control-page), a simple [REST API](Docs/Api.md) and a [Home Assistant integration](https://github.com/mrhteriyaki/magiqtouch-modbus-esp32-ha).
 
-### Home Assistant Integration: 
-[https://github.com/mrhteriyaki/magiqtouch-modbus-esp32-ha](https://github.com/mrhteriyaki/magiqtouch-modbus-esp32-ha)
-
-### Tested Configuration and Limitations: [Link](Docs/Tested.md)
-
-### Hardware List: [Link](Docs/HardwareList.md)
-
-### API Documentation: [Link](Docs/Api.md)
-
-### Configuration Steps:
-1. Download and Install [Arduino IDE](https://www.arduino.cc/en/software/)
-2. Download the contents of the folder [ArduinoControlLAN-AirconControl].
-3. Open the file ArduinoControlLAN-AirconControl.ino the Arduino IDE should open.  
-**Ethernet module (WT32-ETH01) only:** open the NetworkSettings.h tab and change `#define USING_WIRED_ETHERNET 0` to `1`. Leave it at `0` for normal ESP32 modules.
-4. Under Tools, Board manager install the package "esp32 by Espressif Systems" 
-5. Select Tools > Port and select the port related to the ESP32 module.
-6. Click the Upload button (Right pointing Arrow).
-7. Once the upload is completed, restart the device to ensure it resets after the upload.  
-If you are using the Ethernet module with a network cable connected, WiFi is optional and you can skip to step 11.
-8. The device will then broadcast a local WiFi network named 'ESP32-AIRCON', connect to it with passkey 'ExtraTasty123!'
-9. Browse to http://esp32-aircon.local/wifi (or http://192.168.4.1/wifi)  
-10. Enter in your normal WiFi network name/password and click save.  
-The device will then reboot and join the WiFi network with the provided details.  
-(If you enter in the incorrect wifi details, you will need to re-flash with the 'erase all flash' option enabled to clear the saved settings.)
-Once connected to the control panel, the WiFi network can also be [set from the panel](Docs/NewModule.md#wifi-setup-from-the-control-panel).
-11. Confirm the device is accessible by browsing to http://esp32-aircon.local/  
-The [control page](#local-control-page) is displayed. Status information in JSON format is available from http://esp32-aircon.local/api, similar to [this example](Docs/Api.md).  
+## Getting Started
+1. Check the [tested configuration and limitations](Docs/Tested.md) for your system.
+2. Get the parts from the [hardware list](Docs/HardwareList.md).
+3. Install the firmware and connect to WiFi with the [configuration steps](Docs/Configuration.md).
+4. Connect the module using the [wiring diagram](#wiring-diagram).
+5. [Add the module to your system](Docs/NewModule.md) (not required if you are replacing the official WiFi module).
+6. Optional: Install the [Home Assistant integration](https://github.com/mrhteriyaki/magiqtouch-modbus-esp32-ha).
 
 ## Local Control Page
 Browse to http://esp32-aircon.local/ (or the module's IP address) to control the system from a phone or computer, without Home Assistant or an internet connection.
@@ -57,7 +37,8 @@ Wiring diagram for the device:
 ![diagram](Images/diagram.png)
 
 ### For ethernet boards:
-These pins are used when `USING_WIRED_ETHERNET` is set to `1` in NetworkSettings.h (see [Configuration Steps](#configuration-steps)).  
+For the WT32-ETH01, change `#define USING_WIRED_ETHERNET 0` to `1` in NetworkSettings.h before uploading. WiFi setup is optional when a network cable is connected.  
+These pins are used:  
 
 IO5  / RX2 -> RS485 Module 1 TX  
 IO17 / TX2 -> RS485 Module 1 RX  
