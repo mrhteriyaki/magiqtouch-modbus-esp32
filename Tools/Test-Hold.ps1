@@ -12,6 +12,7 @@ Example: .\Test-Hold.ps1 -Address 192.168.20.112
 #>
 param(
     [string]$Address = 'esp32-aircon.local',
+    [string]$Password,          # Only needed if a login password is set on the module.
     [string]$LogFile = (Join-Path (Get-Location).Path ("hold-test-{0:yyyyMMdd-HHmmss}.jsonl" -f (Get-Date))),
     [switch]$IncludeWater,
     [switch]$Force,             # Do not ask questions.
@@ -21,6 +22,10 @@ param(
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 $base = "http://$Address"
+if ($Password) {
+    $login = @{ Authorization = 'Basic ' + [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes("admin:$Password")) }
+    $PSDefaultParameterValues = @{ 'Invoke-RestMethod:Headers' = $login; 'Invoke-WebRequest:Headers' = $login }
+}
 $script:step = 'Setup'
 $script:nextSeq = 0
 $script:lastFrame = @{}

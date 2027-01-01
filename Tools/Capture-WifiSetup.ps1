@@ -23,6 +23,7 @@ Example: .\Capture-WifiSetup.ps1 -Address 192.168.20.112 -Find 'network name', '
 #>
 param(
     [string]$Address = 'esp32-aircon.local',
+    [string]$Password,          # Only needed if a login password is set on the module.
     [string]$LogFile = (Join-Path $PSScriptRoot ("wifi-setup-{0:yyyyMMdd-HHmmss}.jsonl" -f (Get-Date))),
     [string[]]$Find = @(),   # Text to look for, such as the network name and password.
     [int]$Seconds = 0,       # Stop after this long, 0 = until you type done.
@@ -32,6 +33,10 @@ param(
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 $base = "http://$Address"
+if ($Password) {
+    $login = @{ Authorization = 'Basic ' + [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes("admin:$Password")) }
+    $PSDefaultParameterValues = @{ 'Invoke-RestMethod:Headers' = $login; 'Invoke-WebRequest:Headers' = $login }
+}
 
 $script:nextSeq = 0
 $script:missed = 0

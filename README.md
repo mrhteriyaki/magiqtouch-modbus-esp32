@@ -28,7 +28,13 @@ If your system does not have zoning, set "Heater zones on this system" to 1.
 
 The page also has links to the WiFi setup, network information, [Modbus capture](Docs/Api.md#message-capture), [system information](Docs/Api.md#system-information), and to restart the module.
 
-The page and API have no login, so only connect the module to a network you trust.
+### Login
+The page and API can be used by anyone on the network until a password is set, under Login Password on the control page. See [Login](Docs/Api.md#login) for using the API with a password.
+
+- After 5 wrong passwords an IP address is banned for 10 minutes.
+- If you forget the password, use **Forgot password?** on the login page, then [select RESET WEB LOGIN on the control panel](Docs/NewModule.md#reset-the-web-login-from-the-control-panel).
+- The connection is not encrypted (HTTP), so still only connect the module to a network you trust.
+- If updates over WiFi are turned on (`OTA_ENABLED` in NetworkSettings.h) they use their own password, change `OTA_PASSWORD` from the default.
 
 ## Wiring Diagram
 Wiring diagram for the device:  

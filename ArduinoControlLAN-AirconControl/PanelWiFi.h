@@ -19,6 +19,7 @@
 #define PANELWIFI_ENTRYREGISTERS 17
 #define PANELWIFI_PAGESIZE 4
 #define PANELWIFI_MAXNETWORKS 16
+#define PANELWIFI_RESETNAME "RESET WEB LOGIN"  // Not a network, selecting it removes the web login. See WebLogin.
 
 struct PanelNetwork {
   char ssid[PANELWIFI_NAMESIZE + 1];
@@ -31,6 +32,17 @@ struct PanelWiFiState {
   int networkCount;
   PanelNetwork networks[PANELWIFI_MAXNETWORKS];  // Strongest first.
 };
+
+// Put the web login reset first in the list. The last network is dropped if the list is full.
+inline void PanelWiFiAddReset(PanelWiFiState &state) {
+  if (state.networkCount < PANELWIFI_MAXNETWORKS) {
+    state.networkCount++;
+  }
+  memmove(&state.networks[1], &state.networks[0], sizeof(PanelNetwork) * (state.networkCount - 1));
+  memset(&state.networks[0], 0, sizeof(PanelNetwork));
+  strcpy(state.networks[0].ssid, PANELWIFI_RESETNAME);
+  state.networks[0].rssi = -30;
+}
 
 // Text is sent with each pair of characters in reverse order. Output needs size + 1.
 inline void PanelWiFiReadText(const uint8_t *data, int size, char *output) {

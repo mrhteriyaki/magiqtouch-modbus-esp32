@@ -16,6 +16,7 @@ Examples:
 #>
 param(
     [string]$Address = 'esp32-aircon.local',
+    [string]$Password,          # Only needed if a login password is set on the module.
     [string]$LogFile = (Join-Path (Get-Location).Path ("settings-test-{0:yyyyMMdd-HHmmss}.jsonl" -f (Get-Date))),
     [ValidateSet('CoolerMax', 'HeaterMax', 'AutoClean', 'HeaterFanSpeed', 'CoolerQuiet', 'HeaterQuiet', 'TargetTemp', 'PadFlush', 'ManualDrain')]
     [string[]]$Only,
@@ -29,6 +30,10 @@ param(
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 $base = "http://$Address"
+if ($Password) {
+    $login = @{ Authorization = 'Basic ' + [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes("admin:$Password")) }
+    $PSDefaultParameterValues = @{ 'Invoke-RestMethod:Headers' = $login; 'Invoke-WebRequest:Headers' = $login }
+}
 
 $tests = @(
     @{ name = 'CoolerMax'; change = 'Settings > Cooler > Min/Max Set Temperature: lower the maximum by 1 (28 to 27) and save.'; expect = '1C to 1B in EB 06DA, 06ED and 06EF' }

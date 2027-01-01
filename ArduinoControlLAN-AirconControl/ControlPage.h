@@ -142,6 +142,7 @@ static const char CONTROL_PAGE_HTML[] = R"rawliteral(<!DOCTYPE html>
 
   <nav aria-label="Module">
     <a href="/wifi">WiFi Setup <span>Change network</span></a>
+    <a href="/password">Login Password <span>Set, change or turn off</span></a>
     <a href="/network">Network Info <span>IP address and signal</span></a>
     <a href="/modbus">Modbus Capture <span>View live messages</span></a>
     <a href="/raw">Modbus Info <span>Unit status and raw data</span></a>
@@ -301,6 +302,7 @@ static const char CONTROL_PAGE_HTML[] = R"rawliteral(<!DOCTYPE html>
 
     async function getJson(path) {
       const response = await fetch(path, { cache: 'no-store', signal: AbortSignal.timeout(5000) });
+      if (response.status === 401 || response.status === 429) location.reload();   // Shows the login page.
       if (!response.ok) throw new Error(response.status);
       return response.json();
     }

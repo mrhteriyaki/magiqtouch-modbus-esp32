@@ -16,6 +16,7 @@ Example: .\Test-PanelTemp.ps1 -Address 192.168.20.112
 #>
 param(
     [string]$Address = 'esp32-aircon.local',
+    [string]$Password,          # Only needed if a login password is set on the module.
     [string]$LogFile = (Join-Path $PSScriptRoot ("panel-temp-test-{0:yyyyMMdd-HHmmss}.jsonl" -f (Get-Date))),
     [int]$BaselineSeconds = 60,
     [int]$HeatSeconds = 300,    # Longest time to heat the panel.
@@ -27,6 +28,10 @@ param(
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 $base = "http://$Address"
+if ($Password) {
+    $login = @{ Authorization = 'Basic ' + [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes("admin:$Password")) }
+    $PSDefaultParameterValues = @{ 'Invoke-RestMethod:Headers' = $login; 'Invoke-WebRequest:Headers' = $login }
+}
 
 # Temperature registers to show. Part is the byte used, or all for both. W = written by the panel, R = reply from a unit.
 $sensors = @(

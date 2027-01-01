@@ -86,6 +86,32 @@ module_name, zones, the zone names and the detected values were in /api before /
 The control page uses the detected values to hide modes for units that are not installed, use "Show all modes" on the page if a unit is not detected correctly.
 With zones=1 the control page hides zone 2 and the zone 1 on/off button. It does not change what is sent to the panel, and the zone 2 values are still reported.
 
+## Login
+No login is needed unless a password is set at /password. Once set, every page and request needs it except those for logging in and resetting the password.
+
+Send the password with HTTP basic authentication, any username can be used:
+```
+curl -u admin:yourpassword http://192.168.20.112/api
+```
+The Authorization header has to be sent with the first request, the module does not ask for it with a WWW-Authenticate header.
+
+| Response | Meaning |
+|-----------|-----------------|
+| 401 | No password was sent, or it is wrong. |
+| 429 | This IP address is banned for 10 minutes after 5 wrong passwords. Retry-After has the seconds left. The correct password is also refused until then. |
+
+- Wrong passwords are counted for each IP address, and forgotten after 10 minutes or a correct password. Requests without a password are not counted.
+- Bans are cleared by a module restart or a password reset. Browsers that are already logged in keep working during a ban.
+- An integration using an old password is banned after 5 requests. This also affects anything else on the same IP address, so update it when changing the password.
+
+| Request | Description |
+|-----------|-----------------|
+| GET /login/status | JSON without needing the login: login (true if a password is set), reset_seconds and ban_seconds (time left, 0 = not active). |
+| POST /login | password=x as form data, sets the cookie used by the web pages. Lasts 30 days, or until the password is changed. |
+| POST /logout | Clears the cookie in this browser. |
+| POST /login/reset | Lists the reset entry on the control panel for 10 minutes, see [reset the web login](NewModule.md#reset-the-web-login-from-the-control-panel). Returns error 409 in monitor mode or if the panel is not detected. |
+| POST /password | Form data: new=x to set a password (8 to 64 characters) or remove=1 to turn off the login. Also needs current=x if a password is already set. |
+
 ## Commands
 Sending commands is simple using a POST request in plain/text to the path /command EG: http://192.168.20.112/command
 The body should have a single command in the format setting=value
@@ -121,7 +147,7 @@ Additional endpoints are:
 | /errors | Modbus message and error counts for each port, see [Error counters](#error-counters). |
 | /modbus | Page to view the error counters, and start, stop and view the message capture in a web browser. |
 | /wifi | WiFi Configuration Setup Page |
-| /network | Network information |
+| /network | Network information in JSON format: WiFi IP address, signal and MAC address. Ethernet modules also show ETH_IP and ETH_MAC, the IP address is 0.0.0.0 when no cable is connected. |
 | /wifiupdate | Used by the wifi page to save WiFi settings to the device. |
 | /clearsavedwifi | This will clear the saved WiFi settings and restore the default broadcasting AP. |
 | /restart | Restarts the module. |
@@ -225,6 +251,7 @@ Runs the evap unit at a set speed regardless of the panel, for testing and maint
 
 ## Test scripts
 PowerShell scripts in the Tools folder run the system through a series of steps and log the results. All need the system to be off to start.
+If a login password is set, add -Password to the command.
 
 | Script | Description |
 |-----------|-----------------|
@@ -232,6 +259,7 @@ PowerShell scripts in the Tools folder run the system through a series of steps 
 | Test-Hold.ps1 | Maintenance hold, about 6 minutes. |
 | Test-PanelSync.ps1 | Checks acknowledgements, and that the module stays in sync after restarting it and the control panel, about 10 minutes. |
 | Test-Settings.ps1 | Asks you to change settings at the panel and finds which registers hold them, about 2 minutes for each setting. |
+| Test-PanelInfo.ps1 | Asks what the control panel's info screen shows for the pump and drain, and compares it with the flags in register `00 35`. You operate the panel. Uses water and drains the tank, about 10 minutes. |
 | Test-PanelTemp.ps1 | Asks you to warm the control panel with a small heater, and checks if register `08 E7` is its temperature sensor, about 11 minutes. |
 | Test-PanelWifi.ps1 | Asks you to set the WiFi from the control panel with a wrong password, disconnect, use the correct password, then restart it, and checks the messages, monitor mode and saved settings. Changes the module's WiFi network. Use -Original to record the same steps with the original module, that log will contain the WiFi password. About 15 minutes. |
 

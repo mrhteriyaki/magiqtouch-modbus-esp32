@@ -13,6 +13,7 @@ Example: .\Test-PanelSync.ps1 -Address 192.168.20.112
 #>
 param(
     [string]$Address = 'esp32-aircon.local',
+    [string]$Password,          # Only needed if a login password is set on the module.
     [string]$LogFile = (Join-Path (Get-Location).Path ("panel-sync-test-{0:yyyyMMdd-HHmmss}.jsonl" -f (Get-Date))),
     [int]$ListenSeconds = 180,
     [int]$TimeoutSeconds = 300,
@@ -22,6 +23,10 @@ param(
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 $base = "http://$Address"
+if ($Password) {
+    $login = @{ Authorization = 'Basic ' + [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes("admin:$Password")) }
+    $PSDefaultParameterValues = @{ 'Invoke-RestMethod:Headers' = $login; 'Invoke-WebRequest:Headers' = $login }
+}
 
 # Messages the panel writes to the WiFi module, with the average seconds between each before the acknowledgement fix.
 $writes = [ordered]@{

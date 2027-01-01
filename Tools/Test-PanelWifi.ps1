@@ -21,6 +21,7 @@ Example: .\Test-PanelWifi.ps1 -Address 192.168.20.112
 #>
 param(
     [string]$Address = 'esp32-aircon.local',
+    [string]$Password,          # Only needed if a login password is set on the module.
     [switch]$Original,
     [string]$LogFile = (Join-Path $PSScriptRoot ("panel-wifi-{0}-{1:yyyyMMdd-HHmmss}.jsonl" -f $(if ($Original) { 'original' } else { 'test' }), (Get-Date))),
     [int]$MonitorSeconds = 25,
@@ -32,6 +33,10 @@ param(
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 $base = "http://$Address"
+if ($Password) {
+    $login = @{ Authorization = 'Basic ' + [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes("admin:$Password")) }
+    $PSDefaultParameterValues = @{ 'Invoke-RestMethod:Headers' = $login; 'Invoke-WebRequest:Headers' = $login }
+}
 
 $script:step = 'Setup'
 $script:nextSeq = 0

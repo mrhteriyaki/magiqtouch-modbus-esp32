@@ -168,6 +168,7 @@ The ESP32 module answers these registers the same way, so its WiFi can be set fr
 - New details are only saved once connected. If it cannot connect within 25 seconds it goes back to the previous network, and reports disconnected for 2 minutes more so the panel does not take it as success. The original module stays disconnected.
 - Networks without a password are not supported.
 - The app account registers are always blank.
+- During a [web login reset](NewModule.md#reset-the-web-login-from-the-control-panel) the first network in the list is `RESET WEB LOGIN`. Selecting it does not change the WiFi, the module reports that name as the current network for 30 seconds. Not tested on a panel yet.
 - Disconnecting at the panel clears the saved network and restarts the ESP32, which then turns on its own setup network, the same as a new module.
 
 | Register | Access | Description | Status |

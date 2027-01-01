@@ -13,6 +13,7 @@
 #include "NetworkSettings.h"
 #include "PinSettings.h"
 #include "PanelWiFiNetwork.h"
+#include "WebLogin.h"
 #include "ControlPage.h"
 #include "CapturePage.h"
 
@@ -343,28 +344,32 @@ void loop() {
 }
 
 void WebServerTask(void *parameter) {
-  server.on("/", HTTP_GET, webRootResponse);
-  server.on("/api", HTTP_GET, webStatusResponse);
-  server.on("/systeminfo", HTTP_GET, webSystemInfoResponse);
-  server.on("/raw", HTTP_GET, webDebugResponse);
-  server.on("/command", HTTP_POST, webCommandResponse);
-  server.on("/network", HTTP_GET, NetworkInfoResponse);
-  server.on("/capture", HTTP_GET, webCaptureResponse);
-  server.on("/errors", HTTP_GET, webErrorsResponse);
-  server.on("/modbus", HTTP_GET, webCapturePageResponse);
+  WebLogin::Setup(server);
+
+  // These need the login if a password has been set.
+  WebLogin::On("/", HTTP_GET, webRootResponse);
+  WebLogin::On("/api", HTTP_GET, webStatusResponse);
+  WebLogin::On("/systeminfo", HTTP_GET, webSystemInfoResponse);
+  WebLogin::On("/raw", HTTP_GET, webDebugResponse);
+  WebLogin::On("/command", HTTP_POST, webCommandResponse);
+  WebLogin::On("/network", HTTP_GET, NetworkInfoResponse);
+  WebLogin::On("/capture", HTTP_GET, webCaptureResponse);
+  WebLogin::On("/errors", HTTP_GET, webErrorsResponse);
+  WebLogin::On("/modbus", HTTP_GET, webCapturePageResponse);
 
   //WiFi Setup.
-  server.on("/wifi", HTTP_GET, wifiSetupResponse);
-  server.on("/wifiupdate", HTTP_POST, wifiUpdate);
-  server.on("/clearsavedwifi", HTTP_GET, wifiClearSaved);
+  WebLogin::On("/wifi", HTTP_GET, wifiSetupResponse);
+  WebLogin::On("/wifiupdate", HTTP_POST, wifiUpdate);
+  WebLogin::On("/clearsavedwifi", HTTP_GET, wifiClearSaved);
 
   //Management.
-  server.on("/restart", HTTP_GET, restartDevice);
+  WebLogin::On("/restart", HTTP_GET, restartDevice);
 
   server.begin();
 
   while (true) {
     server.handleClient();
+    WebLogin::Update();
     vTaskDelay(1);
   }
 }
@@ -658,6 +663,10 @@ void NetworkInfoResponse() {
   int signal_val = WiFi.RSSI();
   lockVariable();
   hvacJson.clear();
+#if USING_WIRED_ETHERNET == 1
+  hvacJson["ETH_IP"] = ETH.localIP().toString();
+  hvacJson["ETH_MAC"] = ETH.macAddress();
+#endif
   hvacJson["WIFI_IP"] = WiFi.localIP().toString();
   hvacJson["WIFI_dBm"] = signal_val;
   hvacJson["WIFI_MAC"] = WiFi.macAddress();
@@ -1249,6 +1258,10 @@ bool PanelWiFiProcess(uint8_t *msgBuffer, int msgLength) {
       PanelWiFiReadText(msgBuffer + 7, PANELWIFI_PASSWORDSIZE, password);
       if (selectedBlank && password[0] == '\0') {
         PanelWiFiNetwork::Disconnect();  // Disconnect from Wi-Fi on the panel sends both blank.
+      } else if (strcmp(selected, PANELWIFI_RESETNAME) == 0) {
+        WebLogin::PanelReset();  // Any password is accepted.
+      } else if (selected[0] == '\0' && WebLogin::PanelResultShown()) {
+        // Repeat of the reset's password, not for the current network.
       } else {
         PanelWiFiNetwork::Join(selected, password);
       }
@@ -1260,6 +1273,7 @@ bool PanelWiFiProcess(uint8_t *msgBuffer, int msgLength) {
 
   uint8_t reply[MAXMSGSIZE];
   PanelWiFiNetwork::GetState(state);
+  WebLogin::UpdatePanelState(state);
   int length = PanelWiFiReadReply(state, listStart, msgBuffer, msgLength, reply, sizeof(reply));
   if (length == 0) {
     return false;
@@ -1829,7 +1843,9 @@ static const char WIFI_SETUP_HTML[] = R"rawliteral(<!DOCTYPE html>
           body: body.toString()
         });
 
-        if (res.ok) {
+        if (res.status === 401 || res.status === 429) {
+          window.location.reload();   // Shows the login page.
+        } else if (res.ok) {
           window.location.href = '/';
         } else {
           status.classList.add('error');

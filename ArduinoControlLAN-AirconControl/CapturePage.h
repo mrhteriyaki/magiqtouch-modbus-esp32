@@ -187,6 +187,7 @@ static const char CAPTURE_PAGE_HTML[] = R"rawliteral(<!DOCTYPE html>
 
     async function getJson(path) {
       const response = await fetch(path, { cache: 'no-store', signal: AbortSignal.timeout(8000) });
+      if (response.status === 401 || response.status === 429) location.reload();   // Shows the login page.
       if (!response.ok) throw new Error(response.status);
       return response.json();
     }
