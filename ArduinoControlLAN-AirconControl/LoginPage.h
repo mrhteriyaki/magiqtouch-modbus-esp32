@@ -83,7 +83,10 @@ static const char LOGIN_PAGE_HTML[] = R"rawliteral(<!DOCTYPE html>
       <p class="muted">This removes the password. WiFi and other settings are not changed.</p>
       <ol>
         <li>Press Start reset below. You then have 10 minutes.</li>
-        <li>On the control panel, open the MagIQtouch Smart App Setup screen, then WiFi Connection.</li>
+        <li>On the control panel, select <strong>Settings</strong>.</li>
+        <li>On the General tab, select <strong>Wi-Fi Smart App Setup</strong> and wait for it to load.</li>
+        <li>Select <strong>Wi-Fi Connection</strong>.</li>
+        <li>Select <strong>Modify Wi-Fi Connection</strong>. Do not select Disconnect From Wi-Fi, it clears the saved network.</li>
         <li>Select <strong>RESET WEB LOGIN</strong> from the list of networks. If it is not listed, go back and open the list again.</li>
         <li>Enter any 8 characters as the password, such as 12345678, and accept. Do not use a real password.</li>
       </ol>

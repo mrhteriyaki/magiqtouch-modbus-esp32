@@ -33,8 +33,14 @@ If you are prompted for a code, try **7378** (this is the code printed in my man
 7. Once the device startup is complete, it should be ready to go.
 
 ## WiFi setup from the control panel
-The module's WiFi network can be changed from the panel's MagIQtouch Smart App Setup screen, under WiFi Connection.
-Select the network and enter the password. The settings are only saved if the module can connect, otherwise it goes back to the previous network.
+The module's WiFi network can be changed from the panel:
+1. Select **Settings**.
+2. On the General tab, select **Wi-Fi Smart App Setup** and wait for it to load.
+3. Select **Wi-Fi Connection**, it shows the current network.
+4. Select **Modify Wi-Fi Connection**.
+5. Select the network and enter the password.
+
+The settings are only saved if the module can connect, otherwise it goes back to the previous network.
 Disconnect From Wi-Fi clears the saved network and restarts the module, which then broadcasts its own 'ESP32-AIRCON' setup network again.
 The App Account option is for the official app and is not used.
 
@@ -42,10 +48,13 @@ The App Account option is for the official app and is not used.
 Removes a forgotten web login password. WiFi and other settings are not changed.
 
 1. Browse to the module, select **Forgot password?** on the login page, then **Start reset**. This also works while your IP address is banned. You then have 10 minutes.
-2. On the panel, open the MagIQtouch Smart App Setup screen, then WiFi Connection.
-3. Select **RESET WEB LOGIN** from the list of networks. It is only listed during the 10 minutes, if it is missing go back and open the list again.
-4. Enter any 8 characters as the password, such as 12345678. It is not used, so do not enter a real password.
-5. The login page shows when the password has been removed, and has a link to set a new one.
+2. On the panel, select **Settings**.
+3. On the General tab, select **Wi-Fi Smart App Setup** and wait for it to load.
+4. Select **Wi-Fi Connection**.
+5. Select **Modify Wi-Fi Connection**. Do not select Disconnect From Wi-Fi, it clears the saved network.
+6. Select **RESET WEB LOGIN** from the list of networks. It is only listed during the 10 minutes, if it is missing go back and open the list again.
+7. Enter any 8 characters as the password, such as 12345678. It is not used, so do not enter a real password.
+8. The login page shows when the password has been removed, and has a link to set a new one.
 
 The panel should show RESET WEB LOGIN as the connected network for about 30 seconds, then your own network again. The module stays connected to your network the whole time.
 If the 10 minutes ran out the panel shows that it could not connect, and the password is not changed.
